@@ -13,7 +13,7 @@ response splitting.
 nabi add http
 ```
 
-Needs Nabi 0.1 or later.
+Needs Nabi 0.2 or later.
 
 Features `http1`, `http2` and `tls` are on by default; turn off what you do not
 need with `default_features: false`.
