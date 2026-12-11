@@ -1,0 +1,660 @@
+//! WebSocket (RFC 6455): the opening handshake for clients and
+//! servers, framing with masking, fragmentation and control frames,
+//! the closing handshake, over plain TCP or TLS (`ws://`, `wss://`).
+//!
+//! A client connects with `ws::connect` (or `Client::websocket` for its
+//! TLS settings and headers); a server handler answers an upgrade
+//! request with `ws::upgrade`, and the session function then gets the
+//! socket:
+//!
+//! ```nabi,norun
+//! async fn chat(ws: http::ws::WebSocket) {
+//!     loop {
+//!         let got = try await ws.recv() catch _ { return; };
+//!         match got ?? { return; } {
+//!             http::ws::Message::Text(t) => { let _ = try? await ws.send_text(t); },
+//!             _ => {},
+//!         }
+//!     }
+//! }
+//!
+//! async fn handler(req: http::Request) -> http::Response {
+//!     if http::ws::is_upgrade(req) { return http::ws::upgrade(req, chat); }
+//!     http::Response::text("not a WebSocket request")
+//! }
+//! ```
+//!
+//! Received messages are checked as the RFC requires (masking by
+//! side, reserved bits and opcodes, control frame rules, UTF-8 text,
+//! close codes); a violation closes the connection with the matching
+//! close code and fails `recv` with it in `HttpError::code`.
+
+pub mod frame;
+
+use pkg::conn::{Io, Tx, deadline_in};
+use pkg::error::{ErrorKind, HttpError};
+#[cfg(feature = "http1")]
+use pkg::h1;
+#[cfg(feature = "http1")]
+use pkg::h1::Limits;
+use pkg::message::{Request, Response};
+use pkg::method::Method;
+use pkg::status::StatusCode;
+use pkg::ws::frame::{BINARY, CLOSE, CONTINUATION, Frame, INVALID_DATA, NORMAL, NO_STATUS, PING, PONG, PROTOCOL_ERROR, TEXT, TOO_BIG, close_payload, fail, valid_close_code};
+use core::crypto::Sha1;
+use core::encoding::base64;
+use core::future::AsyncFuture;
+
+/// The GUID of the accept key (section 1.3).
+const GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// A message, or a control frame seen by `recv`.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Message {
+    Text(str),
+    Binary(List<u8>),
+    /// A ping; `recv` has already answered it.
+    Ping(List<u8>),
+    Pong(List<u8>),
+    /// The peer's close code (`1005`: none given) and reason; the
+    /// closing handshake is done when `recv` returns it.
+    Close(u16, str),
+}
+
+/// WebSocket settings. Every field has a default.
+#[derive(Clone)]
+pub struct Config {
+    /// Largest frame payload accepted.
+    pub max_frame: usize = 16777216;
+    /// Largest message (all its fragments) accepted.
+    pub max_message: usize = 67108864;
+    /// Send text and binary messages longer than this as fragments of
+    /// this size; `none` sends each in one frame.
+    pub fragment: usize | none = none;
+    /// How long `close` waits for the peer's Close before cutting the
+    /// connection.
+    pub close_timeout: Duration | none = Duration::secs(5);
+    /// Longest wait for one write.
+    pub write_timeout: Duration | none = Duration::secs(30);
+}
+
+struct State {
+    sent_close: bool = false;
+    got_close: bool = false;
+    /// The connection is shut: `recv` returns `none`.
+    done: bool = false;
+    /// Tasks in `recv`.
+    reading: u32 = 0u32;
+    /// Opcode and data of the message being reassembled (opcode 0:
+    /// none).
+    op: u8 = 0u8;
+    parts: List<u8>;
+}
+
+/// A command to the writer task.
+enum Out {
+    /// Write; the error message, or `""`, goes back on the sender.
+    Write(List<u8>, Sender<str>),
+    /// Shut the socket down both ways (a pending read ends) and stop.
+    Shut,
+}
+
+/// One end of a WebSocket connection. Copies and clones share it: one
+/// task may receive while others send (sends go out whole, in order).
+///
+/// A reader task and a writer task own the connection; the handle
+/// talks to them over channels.
+pub struct WebSocket {
+    out: Tx<Out>;
+    /// A message asks the reader for the next frame.
+    want: Tx<i32>;
+    frames: Receiver<Frame | HttpError>;
+    /// Client ends mask what they send and must not get masked frames.
+    client: bool;
+    cfg: Config;
+    protocol: str | none;
+    st: Mutex<State>;
+}
+
+/// `base64(SHA-1(key + GUID))`: the `Sec-WebSocket-Accept` value for
+/// the client's `Sec-WebSocket-Key`.
+///
+/// ```nabi
+/// assert(http::ws::accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+/// ```
+pub fn accept_key(key: str) -> str { base64::encode(Sha1::digest(key + GUID)) }
+
+/// Start the reader and writer tasks on `io` after a finished
+/// handshake. They own `io` and a second handle on it, and close them.
+pub(pkg) fn start(io: Io, client: bool, cfg: Config, protocol: str | none) throws (HttpError) -> WebSocket {
+    let w = try io.split() catch e: HttpError {
+        io.close();
+        throw e;
+    };
+    let (otx, orx) = channel::<Out>();
+    let (wtx, wrx) = channel::<i32>();
+    let (ftx, frx) = channel::<Frame | HttpError>();
+    let timeout = cfg.write_timeout;
+    let max = cfg.max_frame as u64;
+    _ = task::spawn(write_loop(w, orx, timeout));
+    _ = task::spawn(read_loop(io, wrx, ftx, client, max));
+    WebSocket { out: Tx::new(otx), want: Tx::new(wtx), frames: frx, client: client, cfg: cfg, protocol: protocol, st: Mutex::new(State { parts: List::new() }) }
+}
+
+/// Writes frames in order, acknowledging each, until `Shut` or every
+/// handle is gone; then shuts the socket down and closes its handle.
+async fn write_loop(w: Io, rx: Receiver<Out>, timeout: Duration | none) -> i32 {
+    loop {
+        match await rx.recv_async() ?? Out::Shut {
+            Out::Write(data, ack) => {
+                let r = try {
+                    await w.write(data[0:data.len()], deadline_in(timeout));
+                    ""
+                } catch e: HttpError { e.message };
+                let _ = try? ack.send(r);
+            },
+            Out::Shut => break,
+        }
+    }
+    w.shutdown();
+    w.release();
+    while let x: Out = rx.try_recv() {
+        if let Out::Write(_, ack) = x { let _ = try? ack.send("connection closed"); }
+    }
+    0
+}
+
+/// Reads one frame per demand on `want`. At the end of the stream or
+/// after an error (the stream is then out of step) `out` closes; the
+/// handle closes when no more reads are asked for.
+async fn read_loop(io: Io, want: Receiver<i32>, out: Sender<Frame | HttpError>, client: bool, max: u64) -> i32 {
+    while await want.recv_async() is i32 {
+        if !(await read_one(io, client, max, out)) { break; }
+    }
+    out.close();
+    while await want.recv_async() is i32 {}
+    io.close();
+    0
+}
+
+/// Read a frame and send it, or the error, on `out`; whether to go on.
+async fn read_one(io: Io, client: bool, max: u64, out: Sender<Frame | HttpError>) -> bool {
+    let r: Frame | HttpError = try await read_frame(io, client, max) ?? { return false; } catch e: HttpError { e };
+    let more = r is Frame;
+    let _ = try? out.send(r);
+    more
+}
+
+/// The next frame from `io`, unmasked, or `none` at the end of the
+/// stream before a frame began.
+async fn read_frame(io: Io, client: bool, max: u64) throws (HttpError) -> Frame | none {
+    loop {
+        match try frame::parse_head(io.peek(), max) {
+            h: frame::Head => {
+                if client && h.mask is List<u8> { throw fail(PROTOCOL_ERROR, "masked frame from the server"); }
+                if !client && h.mask is none { throw fail(PROTOCOL_ERROR, "unmasked frame from the client"); }
+                try await io.need(h.size + h.len as usize, none);
+                let (f, _, n) = try frame::decode(io.peek(), max) ?? { throw fail(PROTOCOL_ERROR, "incomplete frame"); };
+                io.consume(n);
+                return f;
+            },
+            none => {
+                if !(try await io.fill(none)) {
+                    if io.buffered() == 0 { return none; }
+                    throw HttpError { kind: ErrorKind::Closed, message: "connection closed inside a frame", code: 1006u32 };
+                }
+            },
+        }
+    }
+}
+
+impl Clone for WebSocket {
+    /// Another handle on the same connection.
+    fn clone(self) -> WebSocket {
+        WebSocket { out: self.out, want: self.want, frames: self.frames, client: self.client, cfg: self.cfg, protocol: self.protocol, st: self.st }
+    }
+}
+
+fn closed() -> HttpError { HttpError::new(ErrorKind::Closed, "the WebSocket is closed; open a new connection to send more") }
+
+impl WebSocket {
+    /// The subprotocol the handshake agreed on, if any.
+    pub fn protocol(self) -> str | none { self.protocol }
+
+    /// Whether the closing handshake started (either side sent Close)
+    /// or the connection ended.
+    pub fn is_closed(self) -> bool {
+        let c = false;
+        using g = self.st.lock() {
+            let s = g.get();
+            c = s.sent_close || s.got_close || s.done;
+        }
+        c
+    }
+
+    /// Send a text message.
+    pub async fn send_text(self, s: str) throws (HttpError) { try await self.data(TEXT, s.as_bytes().to_list()); }
+
+    /// Send a binary message.
+    pub async fn send_binary(self, b: List<u8>) throws (HttpError) { try await self.data(BINARY, b); }
+
+    /// Send a ping (at most 125 bytes of payload).
+    pub async fn ping(self, payload: List<u8> = []) throws (HttpError) { try await self.control(PING, payload); }
+
+    /// Send `m`; `Message::Close` closes as `close` does.
+    pub async fn send(self, m: Message) throws (HttpError) {
+        match m {
+            Message::Text(s) => try await self.data(TEXT, s.as_bytes().to_list()),
+            Message::Binary(b) => try await self.data(BINARY, b),
+            Message::Ping(p) => try await self.control(PING, p),
+            Message::Pong(p) => try await self.control(PONG, p),
+            Message::Close(code, reason) => try await self.close(code, reason),
+        }
+    }
+
+    async fn data(self, op: u8, payload: List<u8>) throws (HttpError) {
+        if self.is_closed() { throw closed(); }
+        let size = self.cfg.fragment ?? 0usize;
+        if size == 0 || payload.len() <= size {
+            try await self.write_frame(Frame::new(op, payload));
+            return;
+        }
+        // All fragments in one write: other senders cannot interleave.
+        let wire: List<u8> = List::with_capacity(payload.len() + payload.len() / size * 14 + 14);
+        let at = 0usize;
+        while at < payload.len() {
+            let end = (at + size).min(payload.len());
+            let f = Frame::new(if at == 0 { op } else { CONTINUATION }, payload[at:end].to_list(), end == payload.len());
+            wire.extend(frame::encode(f, self.mask()));
+            at = end;
+        }
+        try await self.write_raw(wire);
+    }
+
+    async fn control(self, op: u8, payload: List<u8>) throws (HttpError) {
+        if payload.len() > frame::MAX_CONTROL {
+            throw HttpError::new(ErrorKind::TooLarge, f"control frame payload of {payload.len()} bytes; write at most 125");
+        }
+        if self.is_closed() { throw closed(); }
+        try await self.write_frame(Frame::new(op, payload));
+    }
+
+    fn mask(self) -> List<u8> | none {
+        if self.client { return std::random::bytes(4); }
+        none
+    }
+
+    async fn write_frame(self, f: Frame) throws (HttpError) { try await self.write_raw(frame::encode(f, self.mask())); }
+
+    async fn write_raw(self, data: List<u8>) throws (HttpError) {
+        let (atx, arx) = channel::<str>();
+        if !self.out.send(Out::Write(data, atx)) { throw closed(); }
+        let m = await arx.recv_async() ?? "connection closed";
+        if !m.is_empty() { throw HttpError::new(ErrorKind::Io, m); }
+    }
+
+    /// Mark Close as sent; `false` if it already was.
+    fn take_close(self) -> bool {
+        let first = false;
+        using g = self.st.lock() {
+            let s = g.get();
+            if !s.sent_close && !s.done {
+                s.sent_close = true;
+                first = true;
+                g.set(s);
+            }
+        }
+        first
+    }
+
+    fn set_got_close(self) {
+        using g = self.st.lock() {
+            let s = g.get();
+            s.got_close = true;
+            g.set(s);
+        }
+    }
+
+    /// Start the closing handshake with `code` (1000-1003, 1007-1011
+    /// or 3000-4999) and a reason (cut to 123 bytes). When no other
+    /// task is in `recv`, wait here for the peer's Close, dropping
+    /// messages that still come; either way the connection is cut after
+    /// `close_timeout`.
+    pub async fn close(self, code: u16 = NORMAL, reason: str = "") throws (HttpError) {
+        if !valid_close_code(code) {
+            throw HttpError::new(ErrorKind::Parse, f"close code {code} cannot be sent; write 1000 (normal) or a code in 3000-4999");
+        }
+        if !self.take_close() { return; }
+        try await self.write_frame(Frame::new(CLOSE, close_payload(code, reason))) catch e: HttpError {
+            self.finish();
+            throw e;
+        };
+        if let d: Duration = self.cfg.close_timeout {
+            let me = self.clone();
+            _ = task::spawn(async {
+                await task::sleep(d);
+                me.finish();
+                0
+            });
+        }
+        let read_here = false;
+        using g = self.st.lock() {
+            let s = g.get();
+            if s.reading == 0u32 && !s.got_close {
+                s.reading = 1u32;
+                read_here = true;
+                g.set(s);
+            }
+        }
+        if !read_here { return; }
+        loop {
+            match await self.next_frame() {
+                x: Frame => if x.opcode == CLOSE {
+                    self.set_got_close();
+                    break;
+                },
+                _ => break,
+            }
+        }
+        self.stop_reading();
+        self.finish();
+    }
+
+    /// Shut the connection: the writer shuts the socket down, which
+    /// ends the reader.
+    pub(pkg) fn finish(self) {
+        let first = false;
+        using g = self.st.lock() {
+            let s = g.get();
+            if !s.done {
+                s.done = true;
+                first = true;
+                g.set(s);
+            }
+        }
+        if !first { return; }
+        _ = self.out.send(Out::Shut);
+        self.out.close();
+        self.want.close();
+    }
+
+    /// Close with the error's code (protocol error unless it carries a
+    /// close code), then give the error back to throw.
+    async fn abort(self, e: HttpError) -> HttpError {
+        let code = if e.code >= 1000u32 && e.code < 5000u32 && e.code != 1006u32 { e.code as u16 } else { PROTOCOL_ERROR };
+        if e.code != 1006u32 && self.take_close() {
+            let _ = try? await self.write_frame(Frame::new(CLOSE, close_payload(code, e.message)));
+        }
+        self.finish();
+        e
+    }
+
+    /// The reader's next frame or error; `none` at the end.
+    async fn next_frame(self) -> Frame | HttpError | none {
+        if !self.want.send(1) { return none; }
+        await self.frames.recv_async()
+    }
+
+    /// The next message: text, binary, a ping (answered already), a
+    /// pong, or the peer's Close (answered already; the connection then
+    /// ends). `none` once the connection is closed. A protocol error
+    /// closes the connection and is thrown with its close code in
+    /// `code`; the connection ending without a Close is `Closed` with
+    /// code 1006.
+    pub async fn recv(self) throws (HttpError) -> Message | none {
+        using g = self.st.lock() {
+            let s = g.get();
+            if s.done { return none; }
+            s.reading += 1u32;
+            g.set(s);
+        }
+        let r = try await self.recv_inner() catch e: HttpError {
+            self.stop_reading();
+            throw e;
+        };
+        self.stop_reading();
+        r
+    }
+
+    fn stop_reading(self) {
+        using g = self.st.lock() {
+            let s = g.get();
+            if s.reading > 0u32 { s.reading -= 1u32; }
+            g.set(s);
+        }
+    }
+
+    async fn recv_inner(self) throws (HttpError) -> Message | none {
+        loop {
+            let fr = match await self.next_frame() {
+                x: Frame => x,
+                e: HttpError => throw await self.abort(e),
+                none => {
+                    let clean = self.is_closed();
+                    self.finish();
+                    if clean { return none; }
+                    throw HttpError { kind: ErrorKind::Closed, message: "connection closed without a Close frame", code: 1006u32 };
+                },
+            };
+            let op = fr.opcode;
+            if op == PING {
+                if !self.is_closed() { let _ = try? await self.write_frame(Frame::new(PONG, fr.payload.clone())); }
+                return Message::Ping(fr.payload);
+            }
+            if op == PONG { return Message::Pong(fr.payload); }
+            if op == CLOSE {
+                let (code, reason) = try frame::parse_close(fr.payload) catch e: HttpError { throw await self.abort(e); };
+                self.set_got_close();
+                if self.take_close() {
+                    let echo: List<u8> = if code == NO_STATUS { [] } else { close_payload(code, "") };
+                    let _ = try? await self.write_frame(Frame::new(CLOSE, echo));
+                }
+                self.finish();
+                return Message::Close(code, reason);
+            }
+            let (cur, have) = self.pending();
+            if op != CONTINUATION {
+                if cur != 0u8 { throw await self.abort(fail(PROTOCOL_ERROR, "new message before the fragmented one ended")); }
+                if fr.fin { return try await self.complete(op, fr.payload); }
+                if fr.payload.len() > self.cfg.max_message { throw await self.abort(fail(TOO_BIG, "message over the size limit")); }
+                self.stash(op, fr.payload);
+                continue;
+            }
+            if cur == 0u8 { throw await self.abort(fail(PROTOCOL_ERROR, "continuation frame outside a fragmented message")); }
+            if have + fr.payload.len() > self.cfg.max_message { throw await self.abort(fail(TOO_BIG, "message over the size limit")); }
+            self.stash(cur, fr.payload);
+            if fr.fin { return try await self.complete(cur, self.stash(0u8, List::new())); }
+        }
+    }
+
+    /// The opcode and size of the message being reassembled.
+    fn pending(self) -> (u8, usize) {
+        let r = (0u8, 0usize);
+        using g = self.st.lock() {
+            let s = g.get();
+            r = (s.op, s.parts.len());
+        }
+        r
+    }
+
+    /// Append `data` to the message being reassembled as `op`; with
+    /// `op` 0, end it and give back its data.
+    #[discardable]
+    fn stash(self, op: u8, data: List<u8>) -> List<u8> {
+        let out: List<u8> = List::new();
+        using g = self.st.lock() {
+            let s = g.get();
+            if op == 0u8 {
+                out = s.parts.clone();
+                s.parts.clear();
+            } else {
+                s.parts.extend(data);
+            }
+            s.op = op;
+            g.set(s);
+        }
+        out
+    }
+
+    async fn complete(self, op: u8, data: List<u8>) throws (HttpError) -> Message {
+        if data.len() > self.cfg.max_message { throw await self.abort(fail(TOO_BIG, "message over the size limit")); }
+        if op == BINARY { return Message::Binary(data); }
+        let s = try str::from_utf8(data) catch _ { throw await self.abort(fail(INVALID_DATA, "text message is not UTF-8")); };
+        Message::Text(s)
+    }
+}
+
+// Server side.
+
+/// A WebSocket session: runs once the handshake is done, owns the
+/// socket until it returns (the connection is then closed).
+pub type Session = fn(WebSocket) -> AsyncFuture<()> + Send + Sync;
+
+/// What the server does with the connection after a 101.
+pub(pkg) struct Upgrade {
+    pub session: Session;
+    pub cfg: Config;
+    pub protocol: str | none;
+}
+
+/// Whether `req` asks for a WebSocket (`GET` with `Upgrade: websocket`
+/// and `Connection: upgrade`).
+pub fn is_upgrade(req: Request) -> bool {
+    req.method == Method::GET && req.headers.has_token("upgrade", "websocket") && req.headers.has_token("connection", "upgrade")
+}
+
+/// The subprotocols the client offered (`Sec-WebSocket-Protocol`), in
+/// order.
+pub fn offered_protocols(req: Request) -> List<str> {
+    let out: List<str> = List::new();
+    for v in req.headers.get_all("sec-websocket-protocol") {
+        for p in v.split(",") {
+            let t = p.trim();
+            if !t.is_empty() { out.push(t); }
+        }
+    }
+    out
+}
+
+fn refuse(status: StatusCode, msg: str) -> Response {
+    Response::new(status).header("content-type", "text/plain; charset=utf-8").with_body(pkg::body::Body::from_str(msg + "\n"))
+}
+
+/// The response that accepts the WebSocket request `req`: a `101` after
+/// which the server runs `session` on the connection. `protocol`: the
+/// subprotocol picked from `offered_protocols(req)` (ignored if it was
+/// not offered). A request that is not a valid upgrade gets the error
+/// response to send instead (400, 405, 426; HTTP/2 connections cannot
+/// upgrade).
+pub fn upgrade(req: Request, session: Session, protocol: str | none = none, cfg: Config | none = none) -> Response {
+    if req.method != Method::GET { return refuse(StatusCode::METHOD_NOT_ALLOWED, "a WebSocket upgrade must be a GET").header("allow", "GET"); }
+    if req.version != pkg::message::Version::Http11 {
+        return refuse(StatusCode::BAD_REQUEST, "WebSocket needs HTTP/1.1; connect without HTTP/2");
+    }
+    if !req.headers.has_token("upgrade", "websocket") || !req.headers.has_token("connection", "upgrade") {
+        return refuse(StatusCode::UPGRADE_REQUIRED, "send Upgrade: websocket and Connection: Upgrade");
+    }
+    if (req.headers.get("sec-websocket-version") ?? "") != "13" {
+        return refuse(StatusCode::UPGRADE_REQUIRED, "unsupported WebSocket version; send Sec-WebSocket-Version: 13").header("sec-websocket-version", "13");
+    }
+    let key = (req.headers.get("sec-websocket-key") ?? "").trim();
+    let raw = try base64::decode(key) catch _ { List::<u8>::new() };
+    if raw.len() != 16 { return refuse(StatusCode::BAD_REQUEST, "invalid Sec-WebSocket-Key; send 16 random bytes in base64"); }
+    let chosen: str | none = none;
+    if let p: str = protocol {
+        for o in offered_protocols(req) {
+            if o == p { chosen = p; }
+        }
+    }
+    let r = Response::new(StatusCode::SWITCHING_PROTOCOLS).header("sec-websocket-accept", accept_key(key));
+    if let p: str = chosen { r.headers.append("sec-websocket-protocol", p); }
+    r.upgrade = Upgrade { session: session, cfg: cfg ?? Config {}, protocol: chosen };
+    r
+}
+
+/// Run `up`'s session on the upgraded server connection `io`; close
+/// normally if the session returns without closing. The caller closes
+/// `io`.
+#[cfg(feature = "http1")]
+pub(pkg) async fn serve(io: Io, up: Upgrade) {
+    let r = try io.detach() catch _ { return; };
+    let ws = try start(r, false, up.cfg, up.protocol) catch _ { return; };
+    let s = up.session;
+    await s(ws.clone());
+    if !ws.is_closed() { let _ = try? await ws.close(); }
+    ws.finish();
+}
+
+// Client side.
+
+/// Open a WebSocket to `url` (`ws://` or `wss://`) with a default
+/// client.
+///
+/// ```nabi,norun
+/// async fn main() throws {
+///     let ws = try await http::ws::connect("wss://echo.example/");
+///     try await ws.send_text("hello");
+///     println(f"{try await ws.recv():?}");
+///     try await ws.close();
+/// }
+/// ```
+#[cfg(feature = "http1")]
+pub async fn connect(url: str, cfg: Config | none = none) throws (HttpError) -> WebSocket {
+    try await pkg::client::Client::new().websocket(try Request::get(url), cfg)
+}
+
+/// The client handshake on the fresh connection `io`, which is closed
+/// if it fails.
+#[cfg(feature = "http1")]
+pub(pkg) async fn handshake(io: Io, req: Request, ua: str | none, lim: Limits, cfg: Config, deadline: Instant | none) throws (HttpError) -> WebSocket {
+    let protocol = try await negotiate(io, req, ua, lim, deadline) catch e: HttpError {
+        io.close();
+        throw e;
+    };
+    try start(io, true, cfg, protocol)
+}
+
+/// Send the upgrade request, check the 101; the agreed subprotocol.
+#[cfg(feature = "http1")]
+async fn negotiate(io: Io, req: Request, ua: str | none, lim: Limits, deadline: Instant | none) throws (HttpError) -> str | none {
+    try req.headers.validate();
+    let u = req.uri;
+    let key = base64::encode(std::random::bytes(16));
+    let out = StrBuf::new();
+    out.push_str(f"GET {u.path_and_query()} HTTP/1.1\r\n");
+    if !req.headers.contains("host") { out.push_str(f"host: {u.authority()}\r\n"); }
+    if !req.headers.contains("user-agent") {
+        if let a: str = ua { out.push_str(f"user-agent: {a}\r\n"); }
+    }
+    let skip = h1::writer_owned(true);
+    for n in ["sec-websocket-key", "sec-websocket-version", "sec-websocket-accept", "sec-websocket-extensions"] { skip.push(n); }
+    h1::push_fields(out, req.headers, skip);
+    out.push_str(f"upgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: {key}\r\nsec-websocket-version: 13\r\n\r\n");
+    try await io.write(out.to_str().as_bytes(), deadline);
+    let block = try await h1::read_block(io, lim.max_head, deadline, deadline) ?? {
+        throw HttpError::new(ErrorKind::Closed, "connection closed before the handshake response");
+    };
+    let rh = try h1::parse_response_head(block, lim);
+    if rh.status != 101u16 {
+        throw HttpError { kind: ErrorKind::Protocol, message: f"WebSocket handshake refused with status {rh.status}", code: rh.status as u32 };
+    }
+    let h = rh.headers;
+    if !h.has_token("upgrade", "websocket") || !h.has_token("connection", "upgrade") {
+        throw HttpError::new(ErrorKind::Protocol, "WebSocket handshake: the 101 lacks Upgrade: websocket / Connection: Upgrade");
+    }
+    if (h.get("sec-websocket-accept") ?? "") != accept_key(key) {
+        throw HttpError::new(ErrorKind::Protocol, "WebSocket handshake: wrong Sec-WebSocket-Accept");
+    }
+    if h.contains("sec-websocket-extensions") {
+        throw HttpError::new(ErrorKind::Protocol, "WebSocket handshake: the server chose an extension that was not offered");
+    }
+    let protocol: str | none = h.get("sec-websocket-protocol");
+    if let p: str = protocol {
+        let ok = false;
+        for o in offered_protocols(req) {
+            if o == p { ok = true; }
+        }
+        if !ok { throw HttpError::new(ErrorKind::Protocol, f"WebSocket handshake: the server chose subprotocol {p:?}, which was not offered"); }
+    }
+    protocol
+}

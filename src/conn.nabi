@@ -126,6 +126,16 @@ impl Io {
         }
     }
 
+    /// A second handle, as `split`, that takes over the unread bytes:
+    /// the connection is read through it from here on.
+    pub fn detach(self) throws (HttpError) -> Io {
+        let d = try self.split();
+        let b = self.st[0];
+        d.st[0] = Buf { data: b.data[b.at:b.data.len()].to_list(), at: 0usize };
+        self.consume(self.buffered());
+        d
+    }
+
     /// Number of unread bytes.
     pub fn buffered(self) -> usize { self.st[0].data.len() - self.st[0].at }
 

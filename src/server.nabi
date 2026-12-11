@@ -22,6 +22,10 @@ use pkg::status::StatusCode;
 use pkg::tls::Side;
 #[cfg(feature = "http1")]
 use pkg::uri::Uri;
+#[cfg(feature = "http1")]
+use pkg::ws;
+#[cfg(feature = "http1")]
+use pkg::ws::Upgrade;
 use core::future::AsyncFuture;
 use core::io::IoError;
 use core::sync::Frozen;
@@ -361,6 +365,14 @@ impl Server {
             r: Response => r,
             none => Response::new(StatusCode::INTERNAL_SERVER_ERROR),
         };
+        if let up: Upgrade = resp.upgrade {
+            if resp.status == StatusCode::SWITCHING_PROTOCOLS && pumped == Pumped::Complete && !self.stopping.load() {
+                try await write_switch(io, resp, cfg.io_timeout);
+                await ws::serve(io, up);
+                return false;
+            }
+            resp = Response::new(StatusCode::SERVICE_UNAVAILABLE);
+        }
         let k = keep && pumped == Pumped::Complete && !self.stopping.load();
         try await write_response(io, resp, head.method, head.version, k, cfg.io_timeout)
     }
@@ -440,6 +452,17 @@ async fn write_error(io: Io, e: HttpError, cfg: ServerConfig) throws (HttpError)
     let msg = e.message + "\n";
     let head = f"HTTP/1.1 {st} {st.reason()}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {msg.len()}\r\nconnection: close\r\ndate: {h1::date_now()}\r\n\r\n";
     try await io.write((head + msg).as_bytes(), deadline_in(cfg.io_timeout));
+}
+
+/// Write the 101 that switches the connection to WebSocket.
+#[cfg(feature = "http1")]
+async fn write_switch(io: Io, resp: Response, timeout: Duration | none) throws (HttpError) {
+    try resp.headers.validate();
+    let out = StrBuf::new();
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n");
+    h1::push_fields(out, resp.headers, h1::writer_owned(false));
+    out.push_str("\r\n");
+    try await io.write(out.to_str().as_bytes(), deadline_in(timeout));
 }
 
 /// Write `resp`; whether the connection may stay open.

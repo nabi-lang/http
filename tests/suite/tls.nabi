@@ -145,3 +145,28 @@ fn key_update_does_not_block_writes() {
         _ = await peer;
     });
 }
+
+#[test]
+fn wss_echo() {
+    task::block_on(async {
+        // HTTP/2 is on: the WebSocket connection still speaks HTTP/1.1.
+        let s = try! Server::bind_tls("127.0.0.1:0", pkg::tests::suite::ws::ws_handler, server_tls());
+        let a = try! s.local_addr();
+        _ = task::spawn(async {
+            try! await s.run();
+            0
+        });
+        let port = a.port();
+        let ws = try! await trusting().websocket(try! Request::get(f"wss://127.0.0.1:{port}/ws"));
+        try! await ws.send_text("over TLS");
+        expect(try! await ws.recv() == pkg::ws::Message::Text("over TLS"), "wss echo");
+        let big = List::filled(70000, 3u8);
+        try! await ws.send_binary(big);
+        expect(try! await ws.recv() == pkg::ws::Message::Binary(big), "wss big");
+        try! await ws.close();
+        expect((try! await ws.recv()) is none, "wss closed");
+        // An untrusted certificate fails the handshake.
+        expect((try? await pkg::ws::connect(f"wss://127.0.0.1:{port}/ws")) is none, "untrusted");
+        await s.shutdown();
+    });
+}

@@ -11,6 +11,8 @@ mod hpack;
 mod model;
 #[cfg(all(feature = "http1", feature = "http2", feature = "tls"))]
 mod tls;
+#[cfg(feature = "http1")]
+mod ws;
 
 pub fn expect(ok: bool, what: str) {
     if !ok { panic(f"check failed: {what}"); }

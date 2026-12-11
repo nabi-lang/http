@@ -6,6 +6,7 @@ use pkg::headers::HeaderMap;
 use pkg::method::Method;
 use pkg::status::StatusCode;
 use pkg::uri::{Uri, form_encode};
+use pkg::ws::Upgrade;
 
 /// The protocol a message travelled over.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -85,6 +86,8 @@ pub struct Response {
     pub version: Version = Version::Http11;
     pub headers: HeaderMap;
     pub body: Body;
+    /// Set by `ws::upgrade`: the session to run after a 101.
+    pub(pkg) upgrade: Upgrade | none = none;
 }
 
 impl Response {

@@ -13,6 +13,7 @@ pub mod method;
 pub mod server;
 pub mod status;
 pub mod uri;
+pub mod ws;
 
 mod conn;
 mod tls;

@@ -31,7 +31,9 @@ impl StatusCode {
     pub const LENGTH_REQUIRED: StatusCode = StatusCode { code: 411u16 };
     pub const CONTENT_TOO_LARGE: StatusCode = StatusCode { code: 413u16 };
     pub const URI_TOO_LONG: StatusCode = StatusCode { code: 414u16 };
+    pub const UNSUPPORTED_MEDIA_TYPE: StatusCode = StatusCode { code: 415u16 };
     pub const EXPECTATION_FAILED: StatusCode = StatusCode { code: 417u16 };
+    pub const UPGRADE_REQUIRED: StatusCode = StatusCode { code: 426u16 };
     pub const HEADER_FIELDS_TOO_LARGE: StatusCode = StatusCode { code: 431u16 };
     pub const INTERNAL_SERVER_ERROR: StatusCode = StatusCode { code: 500u16 };
     pub const NOT_IMPLEMENTED: StatusCode = StatusCode { code: 501u16 };
