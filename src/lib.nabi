@@ -1,5 +1,7 @@
 //! HTTP/1.1 (RFC 9110 / 9112) and HTTP/2 (RFC 9113, HPACK RFC 7541):
-//! the message model, clients and servers on `std::net`.
+//! the message model, clients and servers on `std::net`, with
+//! WebSocket (`ws`, RFC 6455), gzip / deflate Content-Encoding
+//! (`encoding`) and `multipart/form-data` (`multipart`, RFC 7578).
 
 pub mod body;
 pub mod client;
@@ -11,6 +13,7 @@ pub mod h2;
 pub mod headers;
 pub mod message;
 pub mod method;
+pub mod multipart;
 pub mod server;
 pub mod status;
 pub mod uri;

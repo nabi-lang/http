@@ -1,0 +1,147 @@
+// multipart/form-data: building, parsing (whole, byte by byte, odd
+// but valid input), limits and malformed bodies, loopback upload.
+
+use pkg::*;
+use pkg::multipart::{Form, Limits, Part, Reader, boundary_of, parse};
+use pkg::tests::suite::expect;
+
+fn bytes(s: str) -> List<u8> { s.as_bytes().to_list() }
+
+/// A body fed in pieces of `n` bytes.
+fn trickle(data: List<u8>, n: usize) -> Body {
+    let (w, b) = Body::channel();
+    _ = task::spawn(async {
+        let at = 0usize;
+        while at < data.len() {
+            let end = (at + n).min(data.len());
+            try! await w.send(data[at:end].to_list());
+            at = end;
+        }
+        w.finish();
+        0
+    });
+    b
+}
+
+async fn read_all(body: Body, boundary: str, lim: Limits | none = none) throws (HttpError) -> List<Part> {
+    let r = Reader::from_body(body, boundary, lim);
+    let out: List<Part> = List::new();
+    while let p: Part = try await r.next() { out.push(p); }
+    out
+}
+
+fn sample() -> Form {
+    let bin: List<u8> = List::new();
+    for i in 0..3000 { bin.push((i % 256) as u8); }
+    // Data that looks like a boundary but is not one.
+    bin.extend(bytes("\r\n--nabi-test-boundar\r\n--"));
+    (try! Form::with_boundary("nabi-test-boundary"))
+        .text("title", "Hello, \u{B098}\u{BE44}")
+        .text("empty", "")
+        .file("upload", "a \"b\".bin", "application/x-test", bin)
+        .part(Part::field("extra", "x").header("x-note", "kept"))
+}
+
+#[test]
+fn build_and_parse() {
+    task::block_on(async {
+        let f = sample();
+        expect(f.content_type() == "multipart/form-data; boundary=nabi-test-boundary", "content type");
+        let wire = f.to_bytes();
+        let want = f.parts();
+        for n in [1usize, 2usize, 17usize, 4096usize, 1000000usize] {
+            let got = try! await read_all(trickle(wire.clone(), n), "nabi-test-boundary");
+            expect(got.len() == 4usize, f"{n}: count {got.len()}");
+            expect(got[0].name == "title" && try! got[0].text() == "Hello, \u{B098}\u{BE44}" && got[0].filename is none, "text field");
+            expect(got[1].name == "empty" && got[1].data.is_empty(), "empty field");
+            expect(got[2].filename == "a %22b%22.bin" && got[2].content_type == "application/x-test" && got[2].data == want[2].data, f"{n}: file");
+            expect(got[3].headers.get("x-note") == "kept", "extra header");
+        }
+        let a = Form::new();
+        let b = Form::new();
+        expect(a.boundary() != b.boundary() && a.boundary().len() == 29usize, "random boundaries");
+        expect((try? Form::with_boundary("")) is none && (try? Form::with_boundary("x".repeat(71))) is none && (try? Form::with_boundary("a\"b")) is none, "invalid boundaries");
+        expect(boundary_of("Multipart/Form-Data; charset=utf-8; boundary=abc") == "abc", "boundary param");
+    });
+}
+
+#[test]
+fn lenient_but_valid_input() {
+    task::block_on(async {
+        // A preamble, padding after a boundary, filename*, a quoted
+        // name with an escape, lowercase header names, an epilogue.
+        let body = "preamble to ignore\r\n--XyZ  \r\n" +
+            "Content-Disposition: form-data; name=\"a\\\"q\"\r\n\r\none\r\n" +
+            "--XyZ\r\ncontent-disposition: form-data; name=f; filename=\"plain.txt\"; filename*=UTF-8''%E2%82%AC.txt\r\ncontent-type: text/plain\r\n\r\n\r\ntwo\r\n\r\n" +
+            "--XyZ--\r\nepilogue";
+        let got = try! await read_all(Body::from_str(body), "XyZ");
+        expect(got.len() == 2usize && got[0].name == "a\"q" && try! got[0].text() == "one", "first");
+        expect(got[1].filename == "\u{20AC}.txt" && got[1].content_type == "text/plain" && try! got[1].text() == "\r\ntwo\r\n", "second");
+        // No preamble, first boundary at the very start.
+        let tight = try! await read_all(Body::from_str("--b\r\ncontent-disposition: form-data; name=x\r\n\r\ny\r\n--b--"), "b");
+        expect(tight.len() == 1usize && try! tight[0].text() == "y", "tight");
+    });
+}
+
+async fn fail_code(body: str, boundary: str, lim: Limits | none = none) -> u32 {
+    try {
+        _ = await read_all(Body::from_str(body), boundary, lim);
+        0u32
+    } catch e: HttpError { e.code }
+}
+
+#[test]
+fn limits_and_malformed() {
+    task::block_on(async {
+        let f = sample().to_bytes();
+        let e = try { _ = await read_all(Body::from_bytes(f.clone()), "nabi-test-boundary", Limits { max_part: 100usize }); 0u32 } catch e: HttpError { e.code };
+        expect(e == 413u32, "part too large");
+        let e2 = try { _ = await read_all(Body::from_bytes(f.clone()), "nabi-test-boundary", Limits { max_parts: 2usize }); 0u32 } catch e: HttpError { e.code };
+        expect(e2 == 413u32, "too many parts");
+        let e3 = try { _ = await read_all(Body::from_bytes(f.clone()), "nabi-test-boundary", Limits { max_total: 1000u64 }); 0u32 } catch e: HttpError { e.code };
+        expect(e3 == 413u32, "body too large");
+        let longhead = "--b\r\ncontent-disposition: form-data; name=x\r\nx-pad: " + "p".repeat(10000) + "\r\n\r\ny\r\n--b--";
+        expect(await fail_code(longhead, "b") == 413u32, "header too large");
+        let cases = [
+            "--b\r\ncontent-disposition: form-data; name=x\r\n\r\nno end",
+            "--b\r\ncontent-disposition: form-data; name=x\r\n\r\ny\r\n--b",
+            "--bjunk\r\ncontent-disposition: form-data; name=x\r\n\r\ny\r\n--b--",
+            "--b\r\ncontent-disposition: form-data\r\n\r\ny\r\n--b--",
+            "--b\r\ncontent-disposition: attachment; name=x\r\n\r\ny\r\n--b--",
+            "--b\r\n\r\ny\r\n--b--",
+            "--b\r\nno colon\r\n\r\ny\r\n--b--",
+            "no boundary at all",
+        ];
+        for c in cases { expect(await fail_code(c, "b") == 400u32, f"{c:?}"); }
+        let req = (try! Request::post("http://x/")).text("plain");
+        let wrong = try { _ = Reader::new(req); 0u32 } catch e: HttpError { e.code };
+        expect(wrong == 415u32, "not multipart");
+    });
+}
+
+async fn upload(req: Request) -> Response {
+    let parts = try await parse(req) catch e: HttpError {
+        return Response::text(e.message).with_status(try StatusCode::new(e.code as u16) catch _ { StatusCode::BAD_REQUEST });
+    };
+    let out = StrBuf::new();
+    for p in parts { out.push_str(f"{p.name}:{p.filename ?? "-"}:{p.data.len()};"); }
+    Response::text(out.to_str())
+}
+
+#[test]
+fn loopback_upload() {
+    task::block_on(async {
+        let s = try! Server::bind("127.0.0.1:0", upload);
+        let a = try! s.local_addr();
+        _ = task::spawn(async {
+            try! await s.run();
+            0
+        });
+        let form = Form::new().text("a", "1").file("f", "x.bin", "application/octet-stream", List::filled(100000, 9u8));
+        let r = try! await Client::new().send((try! Request::post(f"http://{a}/")).multipart(form));
+        expect(r.status == StatusCode::OK && try! await r.body.text() == "a:-:1;f:x.bin:100000;", "uploaded");
+        let bad = try! await Client::new().send((try! Request::post(f"http://{a}/")).text("x"));
+        expect(bad.status.as_u16() == 415u16, "415");
+        await s.shutdown();
+    });
+}

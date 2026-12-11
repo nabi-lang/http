@@ -4,6 +4,7 @@ use pkg::body::Body;
 use pkg::error::HttpError;
 use pkg::headers::HeaderMap;
 use pkg::method::Method;
+use pkg::multipart::Form;
 use pkg::status::StatusCode;
 use pkg::uri::{Uri, form_encode};
 use pkg::ws::Upgrade;
@@ -71,6 +72,12 @@ impl Request {
     pub fn text(self, s: str) -> Request {
         if !self.headers.contains("content-type") { self.headers.append("content-type", "text/plain; charset=utf-8"); }
         self.with_body(Body::from_str(s))
+    }
+
+    /// A `multipart/form-data` body: fields and files.
+    pub fn multipart(self, form: Form) -> Request {
+        self.headers.insert("content-type", form.content_type());
+        self.with_body(Body::from_bytes(form.to_bytes()))
     }
 
     /// A form body (`application/x-www-form-urlencoded`).
