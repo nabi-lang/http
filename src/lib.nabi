@@ -4,6 +4,7 @@
 pub mod body;
 pub mod client;
 pub mod cookie;
+pub mod encoding;
 pub mod error;
 pub mod h1;
 pub mod h2;

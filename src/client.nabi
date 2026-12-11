@@ -5,6 +5,7 @@ use pkg::body::Body;
 #[cfg(feature = "http1")]
 use pkg::body::Chunk;
 use pkg::conn::{Io, deadline_in, dial, earlier, start_tls};
+use pkg::encoding;
 use pkg::error::{ErrorKind, HttpError};
 #[cfg(feature = "http1")]
 use pkg::h1;
@@ -47,6 +48,11 @@ pub struct ClientConfig {
     pub user_agent: str | none = "nabi-http/0.2";
     pub limits: Limits = Limits {};
     pub h2: h2::Config = h2::Config {};
+    /// Send `Accept-Encoding: gzip, deflate` when a request has no
+    /// `Accept-Encoding`, and decode such responses as they are read
+    /// (`Content-Encoding` and `Content-Length` are then removed). A
+    /// request that sets `Accept-Encoding` itself gets the body as sent.
+    pub decompress: bool = true;
 }
 
 struct Pooled {
@@ -138,6 +144,15 @@ impl Client {
 
     /// One request / response, no redirects.
     pub async fn send_once(self, req: Request) throws (HttpError) -> Response {
+        let auto = self.cfg.decompress && !req.headers.contains("accept-encoding");
+        if auto { req.headers.append("accept-encoding", encoding::SUPPORTED); }
+        let head = req.method == Method::HEAD;
+        let resp = try await self.exchange(req);
+        if auto && !head { return encoding::decompress_response(resp); }
+        resp
+    }
+
+    async fn exchange(self, req: Request) throws (HttpError) -> Response {
         let u = req.uri;
         let secure = u.scheme == "https";
         if !secure && u.scheme != "http" { throw HttpError::new(ErrorKind::Unsupported, f"unsupported scheme {u.scheme:?}"); }

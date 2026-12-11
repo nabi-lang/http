@@ -8,7 +8,9 @@ Package {
     repository: "https://github.com/nabi-lang/http",
     keywords: ["http", "http2", "client", "server", "web"],
     categories: ["network-programming", "web-programming"],
-    deps: {},
+    deps: {
+        "compress": Dep::version("^0.2"),
+    },
     features: {
         "default": ["http1", "http2", "tls"],
         "http1": [],

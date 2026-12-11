@@ -5,6 +5,8 @@
 #[cfg(feature = "http1")]
 use pkg::body::{Body, Chunk};
 use pkg::conn::{Io, Tx, deadline_in, io_err, start_tls};
+use pkg::encoding;
+use pkg::encoding::Compression;
 use pkg::error::{ErrorKind, HttpError};
 #[cfg(feature = "http1")]
 use pkg::h1;
@@ -53,6 +55,10 @@ pub struct ServerConfig {
     pub http2: bool = cfg!(feature = "http2");
     /// HTTP/2 settings.
     pub h2: h2::Config = h2::Config {};
+    /// Compress responses for clients that accept gzip or deflate (see
+    /// `encoding::compress_response` for which ones); `none` sends them
+    /// as the handler made them.
+    pub compression: Compression | none = none;
 }
 
 struct ConnEntry {
@@ -121,11 +127,16 @@ impl Server {
         let at = try l.local_addr() catch e: IoError { throw io_err(e); };
         let (tx, rx) = channel::<i32>();
         let ls: List<TcpListener> = [l];
+        let conf = cfg ?? ServerConfig {};
+        let h: Handler = match conf.compression {
+            c: Compression => |req: Request| compressed(handler, c, req),
+            none => handler,
+        };
         Server {
             l: Mutex::new(ls),
             addr: at,
-            handler: handler,
-            cfg: cfg ?? ServerConfig {},
+            handler: h,
+            cfg: conf,
             stopping: Atomic::new(false),
             ids: Atomic::new(0u64),
             conns: Mutex::new(Dict::new()),
@@ -376,6 +387,14 @@ impl Server {
         let k = keep && pumped == Pumped::Complete && !self.stopping.load();
         try await write_response(io, resp, head.method, head.version, k, cfg.io_timeout)
     }
+}
+
+/// `h`'s response to `req`, compressed as `c` says.
+async fn compressed(h: Handler, c: Compression, req: Request) -> Response {
+    let method = req.method;
+    let accept = encoding::accept_of(req.headers);
+    let resp = await h(req);
+    encoding::compress_response(method, accept, resp, c)
 }
 
 /// Shut down a connection's socket: its reads and writes end.
