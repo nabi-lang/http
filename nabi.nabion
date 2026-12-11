@@ -1,6 +1,6 @@
 Package {
     name: "http",
-    version: "0.2.0",
+    version: "0.2.1",
     nabi_version: "0.2.0",
     toolchain: "0.2",
     description: "HTTP/1.1 and HTTP/2 client and server: strict parsing, HPACK, streaming bodies, connection pooling, WebSocket, gzip/deflate, multipart forms",

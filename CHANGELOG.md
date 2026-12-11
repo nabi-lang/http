@@ -2,6 +2,18 @@
 
 All notable changes to this package. Versions follow semver, independent of the Nabi toolchain.
 
+## 0.2.1 (2026-12-11)
+
+- WebSocket (RFC 6455) on the client (`ws::connect`, `Client::websocket`,
+  ws:// and wss://) and the server (`ws::upgrade`): fragmentation,
+  ping/pong, the closing handshake, UTF-8 checks and size limits.
+- Content-Encoding: the client asks for gzip and deflate and decodes them
+  (`ClientConfig::decompress`, on by default); the server compresses
+  text-like responses with `ServerConfig::compression`.
+- multipart/form-data: `Form` and `Request::multipart` build bodies;
+  `multipart::Reader` and `multipart::parse` read them, with limits.
+- The `compress` package is now a dependency.
+
 ## 0.2.0 (2026-12-10)
 
 - Builds with the Nabi 0.2 series (`toolchain: "0.2"`). Projects on 0.1
