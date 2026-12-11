@@ -3,12 +3,14 @@ Package {
     version: "0.2.0",
     nabi_version: "0.2.0",
     toolchain: "0.2",
-    description: "HTTP/1.1 and HTTP/2 client and server: strict parsing, HPACK, streaming bodies, connection pooling",
+    description: "HTTP/1.1 and HTTP/2 client and server: strict parsing, HPACK, streaming bodies, connection pooling, WebSocket, gzip/deflate, multipart forms",
     license: "MIT OR Apache-2.0",
     repository: "https://github.com/nabi-lang/http",
     keywords: ["http", "http2", "client", "server", "web"],
     categories: ["network-programming", "web-programming"],
-    deps: {},
+    deps: {
+        "compress": Dep::version("^0.2"),
+    },
     features: {
         "default": ["http1", "http2", "tls"],
         "http1": [],

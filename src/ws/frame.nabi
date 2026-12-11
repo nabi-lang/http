@@ -1,0 +1,187 @@
+//! WebSocket frames (RFC 6455 section 5): the wire codec, masking and
+//! the checks every received frame must pass.
+
+use pkg::error::{ErrorKind, HttpError};
+
+/// Opcodes.
+pub const CONTINUATION: u8 = 0x0u8;
+pub const TEXT: u8 = 0x1u8;
+pub const BINARY: u8 = 0x2u8;
+pub const CLOSE: u8 = 0x8u8;
+pub const PING: u8 = 0x9u8;
+pub const PONG: u8 = 0xAu8;
+
+/// Close codes (section 7.4.1).
+pub const NORMAL: u16 = 1000u16;
+pub const GOING_AWAY: u16 = 1001u16;
+pub const PROTOCOL_ERROR: u16 = 1002u16;
+pub const UNSUPPORTED: u16 = 1003u16;
+/// Reported when a Close frame carried no code; never sent.
+pub const NO_STATUS: u16 = 1005u16;
+/// Reported when the connection ended without a Close frame; never
+/// sent.
+pub const ABNORMAL: u16 = 1006u16;
+pub const INVALID_DATA: u16 = 1007u16;
+pub const POLICY: u16 = 1008u16;
+pub const TOO_BIG: u16 = 1009u16;
+pub const INTERNAL: u16 = 1011u16;
+
+/// Longest payload of a control frame.
+pub const MAX_CONTROL: usize = 125;
+
+/// A frame. Received frames come unmasked; `encode` masks.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Frame {
+    pub fin: bool = true;
+    /// RSV1-3 as the low three bits; nonzero only with an extension.
+    pub rsv: u8 = 0u8;
+    pub opcode: u8;
+    pub payload: List<u8>;
+}
+
+impl Frame {
+    pub fn new(opcode: u8, payload: List<u8>, fin: bool = true) -> Frame {
+        Frame { fin: fin, opcode: opcode, payload: payload }
+    }
+
+    pub fn is_control(self) -> bool { self.opcode >= 0x8u8 }
+}
+
+/// A frame head: its size in bytes, the payload length and the masking
+/// key if any.
+#[derive(Clone, Debug)]
+pub struct Head {
+    pub fin: bool;
+    pub rsv: u8;
+    pub opcode: u8;
+    pub len: u64;
+    pub mask: List<u8> | none;
+    pub size: usize;
+}
+
+/// A protocol failure, answered with close code `code`.
+pub(pkg) fn fail(code: u16, msg: str) -> HttpError {
+    let kind = if code == TOO_BIG { ErrorKind::TooLarge } else { ErrorKind::Protocol };
+    HttpError { kind: kind, message: msg, code: code as u32 }
+}
+
+/// Parse the head at the start of `buf`; `none` until it is complete.
+/// Throws on a reserved opcode, RSV bits, a fragmented or oversized
+/// control frame, or a payload over `max` bytes (`TOO_BIG`).
+pub fn parse_head(buf: Slice<u8>, max: u64 = u64::MAX) throws (HttpError) -> Head | none {
+    if buf.len() < 2 { return none; }
+    let b0 = buf[0];
+    let b1 = buf[1];
+    let fin = (b0 & 0x80u8) != 0u8;
+    let rsv = (b0 >> 4u8) & 0x7u8;
+    let op = b0 & 0xFu8;
+    let masked = (b1 & 0x80u8) != 0u8;
+    let len = (b1 & 0x7Fu8) as u64;
+    let at = 2usize;
+    if rsv != 0u8 { throw fail(PROTOCOL_ERROR, "RSV bits set without a negotiated extension"); }
+    if op > 0xAu8 || op > 0x2u8 && op < 0x8u8 { throw fail(PROTOCOL_ERROR, f"reserved opcode {op}"); }
+    if op >= 0x8u8 {
+        if !fin { throw fail(PROTOCOL_ERROR, "fragmented control frame"); }
+        if len > MAX_CONTROL as u64 { throw fail(PROTOCOL_ERROR, "control frame payload over 125 bytes"); }
+    }
+    if len == 126u64 {
+        if buf.len() < 4 { return none; }
+        len = (buf[2] as u64) << 8u64 | buf[3] as u64;
+        at = 4;
+    } else if len == 127u64 {
+        if buf.len() < 10 { return none; }
+        len = 0u64;
+        for i in 2..10 { len = len << 8u64 | buf[i] as u64; }
+        if (len >> 63u64) != 0u64 { throw fail(PROTOCOL_ERROR, "payload length has its top bit set"); }
+        at = 10;
+    }
+    if len > max { throw fail(TOO_BIG, f"frame of {len} bytes is over the limit of {max}"); }
+    let mask: List<u8> | none = none;
+    if masked {
+        if buf.len() < at + 4 { return none; }
+        mask = buf[at:at + 4].to_list();
+        at += 4;
+    }
+    Head { fin: fin, rsv: rsv, opcode: op, len: len, mask: mask, size: at }
+}
+
+/// XOR `data` with the 4-byte `key`, in place.
+pub fn apply_mask(data: List<u8>, key: Slice<u8>) {
+    for i in 0..data.len() { data[i] = data[i] ^ key[i % 4]; }
+}
+
+/// A complete frame at the start of `buf`, unmasked, and the bytes it
+/// took; `none` until all of it is there.
+pub fn decode(buf: Slice<u8>, max: u64 = u64::MAX) throws (HttpError) -> (Frame, bool, usize) | none {
+    let h = try parse_head(buf, max) ?? { return none; };
+    let end = h.size + h.len as usize;
+    if buf.len() < end { return none; }
+    let p = buf[h.size:end].to_list();
+    let masked = false;
+    if let k: List<u8> = h.mask {
+        apply_mask(p, k[0:4]);
+        masked = true;
+    }
+    (Frame { fin: h.fin, rsv: h.rsv, opcode: h.opcode, payload: p }, masked, end)
+}
+
+/// `f` on the wire, masked with the 4-byte `mask` when given (a
+/// client's frames must be, a server's must not).
+pub fn encode(f: Frame, mask: List<u8> | none = none) -> List<u8> {
+    let n = f.payload.len();
+    let out: List<u8> = List::with_capacity(n + 14);
+    out.push((if f.fin { 0x80u8 } else { 0u8 }) | (f.rsv & 0x7u8) << 4u8 | f.opcode & 0xFu8);
+    let mbit = if mask is List<u8> { 0x80u8 } else { 0u8 };
+    if n < 126 {
+        out.push(mbit | n as u8);
+    } else if n < 65536 {
+        out.push(mbit | 126u8);
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
+    } else {
+        out.push(mbit | 127u8);
+        let v = n as u64;
+        for i in 0..8 { out.push((v >> ((7 - i) * 8) as u64) as u8); }
+    }
+    match mask {
+        k: List<u8> => {
+            out.extend(k[0:4]);
+            let at = out.len();
+            out.extend(f.payload);
+            for i in 0..n { out[at + i] = out[at + i] ^ k[i % 4]; }
+        },
+        none => out.extend(f.payload),
+    }
+    out
+}
+
+/// A Close payload: the code and the UTF-8 reason (at most 123 bytes;
+/// longer is cut at a character boundary).
+pub fn close_payload(code: u16, reason: str) -> List<u8> {
+    let out: List<u8> = [(code >> 8u16) as u8, code as u8];
+    let r = reason;
+    if r.len() > MAX_CONTROL - 2 {
+        let cut = MAX_CONTROL - 2;
+        while !r.is_char_boundary(cut) { cut -= 1; }
+        r = r[0:cut];
+    }
+    out.extend(r.as_bytes());
+    out
+}
+
+/// Whether `code` may appear in a Close frame (section 7.4).
+pub fn valid_close_code(code: u16) -> bool {
+    if code >= 3000u16 && code <= 4999u16 { return true; }
+    code >= 1000u16 && code <= 1011u16 && code != 1004u16 && code != 1005u16 && code != 1006u16
+}
+
+/// The code and reason of a received Close payload; `(NO_STATUS, "")`
+/// when empty.
+pub fn parse_close(p: List<u8>) throws (HttpError) -> (u16, str) {
+    if p.is_empty() { return (NO_STATUS, ""); }
+    if p.len() == 1 { throw fail(PROTOCOL_ERROR, "Close payload of one byte"); }
+    let code = (p[0] as u16) << 8u16 | p[1] as u16;
+    if !valid_close_code(code) { throw fail(PROTOCOL_ERROR, f"invalid close code {code}"); }
+    let reason = try str::from_utf8(p[2:p.len()]) catch _ { throw fail(INVALID_DATA, "close reason is not UTF-8"); };
+    (code, reason)
+}

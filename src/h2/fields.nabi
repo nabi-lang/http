@@ -4,7 +4,7 @@
 use pkg::body::Body;
 use pkg::error::HttpError;
 use pkg::h1;
-use pkg::h2::frame::{conn_err, PROTOCOL_ERROR};
+use pkg::h2::frame::{PROTOCOL_ERROR, conn_err};
 use pkg::headers::{HeaderMap, is_tchar};
 use pkg::message::{Request, Response, Version};
 use pkg::method::Method;

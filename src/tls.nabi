@@ -16,7 +16,7 @@ use core::io::IoErrorKind;
 use std::net::TcpStream;
 use std::net::tls;
 #[cfg(feature = "tls")]
-use std::net::{ReadHalf, WriteHalf, Shutdown};
+use std::net::{ReadHalf, Shutdown, WriteHalf};
 
 pub(pkg) enum Op {
     /// Write; the error message, or `""`, goes back on the sender.

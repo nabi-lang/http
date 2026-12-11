@@ -1,6 +1,6 @@
 // Huffman code of HPACK (table from RFC 7541 Appendix B).
 
-use pkg::error::{HttpError, ErrorKind};
+use pkg::error::{ErrorKind, HttpError};
 
 /// Code of each byte, MSB-aligned to its length.
 const CODES: [u32; 256] = [

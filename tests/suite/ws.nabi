@@ -1,0 +1,248 @@
+// WebSocket: the frame codec and RFC 6455 examples, handshake checks,
+// loopback client and server over TCP and TLS, protocol violations.
+
+use pkg::*;
+use pkg::tests::suite::expect;
+use pkg::tests::suite::h1::raw;
+use pkg::ws::frame;
+use pkg::ws::frame::{BINARY, CLOSE, CONTINUATION, Frame, PING, PONG, TEXT};
+use pkg::ws::{Message, WebSocket};
+
+fn bytes(s: str) -> List<u8> { s.as_bytes().to_list() }
+
+#[test]
+fn accept_key_rfc_example() {
+    // RFC 6455 section 1.3.
+    expect(ws::accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "accept key");
+}
+
+#[test]
+fn frame_rfc_examples() {
+    // RFC 6455 section 5.7.
+    let hello = bytes("Hello");
+    let single: List<u8> = [0x81u8, 0x05u8, 0x48u8, 0x65u8, 0x6cu8, 0x6cu8, 0x6fu8];
+    expect(frame::encode(Frame::new(TEXT, hello)) == single, "unmasked text");
+    let masked: List<u8> = [0x81u8, 0x85u8, 0x37u8, 0xfau8, 0x21u8, 0x3du8, 0x7fu8, 0x9fu8, 0x4du8, 0x51u8, 0x58u8];
+    let key: List<u8> = [0x37u8, 0xfau8, 0x21u8, 0x3du8];
+    expect(frame::encode(Frame::new(TEXT, hello), key) == masked, "masked text");
+    let (f, m, n) = try! frame::decode(masked[0:masked.len()]) ?? panic("complete");
+    expect(f.fin && f.opcode == TEXT && f.payload == hello && m && n == 11usize, "decode masked");
+    let hel: List<u8> = [0x01u8, 0x03u8, 0x48u8, 0x65u8, 0x6cu8];
+    let lo: List<u8> = [0x80u8, 0x02u8, 0x6cu8, 0x6fu8];
+    expect(frame::encode(Frame::new(TEXT, bytes("Hel"), false)) == hel, "first fragment");
+    expect(frame::encode(Frame::new(CONTINUATION, bytes("lo"))) == lo, "last fragment");
+    let ping: List<u8> = [0x89u8, 0x05u8, 0x48u8, 0x65u8, 0x6cu8, 0x6cu8, 0x6fu8];
+    expect(frame::encode(Frame::new(PING, hello)) == ping, "ping");
+    let pong: List<u8> = [0x8au8, 0x85u8, 0x37u8, 0xfau8, 0x21u8, 0x3du8, 0x7fu8, 0x9fu8, 0x4du8, 0x51u8, 0x58u8];
+    expect(frame::encode(Frame::new(PONG, hello), key) == pong, "masked pong");
+    // 256 bytes: 16-bit length; 65536 bytes: 64-bit length.
+    let b256 = frame::encode(Frame::new(BINARY, List::filled(256, 7u8)));
+    expect(b256[0:4].to_list() == [0x82u8, 0x7Eu8, 0x01u8, 0x00u8] && b256.len() == 260usize, "16-bit length");
+    let b64k = frame::encode(Frame::new(BINARY, List::filled(65536, 7u8)));
+    expect(b64k[0:10].to_list() == [0x82u8, 0x7Fu8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8] && b64k.len() == 65546usize, "64-bit length");
+    let (big, _, used) = try! frame::decode(b64k[0:b64k.len()]) ?? panic("complete");
+    expect(big.payload.len() == 65536usize && used == 65546usize, "decode 64-bit length");
+}
+
+#[test]
+fn frame_decode_partial_and_invalid() {
+    let wire = frame::encode(Frame::new(BINARY, List::filled(300, 1u8)), [1u8, 2u8, 3u8, 4u8]);
+    for cut in [0usize, 1usize, 3usize, 7usize, 299usize, wire.len() - 1] {
+        expect((try! frame::decode(wire[0:cut])) is none, f"partial {cut}");
+    }
+    let bad = [
+        // (frame, close code)
+        ([0xC1u8, 0x00u8], 1002u32),                    // RSV1
+        ([0x83u8, 0x00u8], 1002u32),                    // reserved opcode
+        ([0x8Bu8, 0x00u8], 1002u32),                    // reserved control opcode
+        ([0x09u8, 0x00u8], 1002u32),                    // fragmented ping
+        ([0x89u8, 0x7Eu8, 0x00u8, 0x7Eu8], 1002u32),    // ping over 125 bytes
+    ];
+    for (b, code) in bad {
+        let got = try { _ = frame::decode(b[0:b.len()]); 0u32 } catch e: HttpError { e.code };
+        expect(got == code, f"{b:?}: got {got}");
+    }
+    let over = frame::encode(Frame::new(BINARY, List::filled(200, 0u8)));
+    let e = try { _ = frame::decode(over[0:over.len()], 100u64); 0u32 } catch e: HttpError { e.code };
+    expect(e == 1009u32, "over max");
+}
+
+#[test]
+fn close_payloads() {
+    expect(try! frame::parse_close([]) == (1005u16, ""), "empty close");
+    expect(try! frame::parse_close(frame::close_payload(1000u16, "bye")) == (1000u16, "bye"), "code and reason");
+    for code in [999u16, 1004u16, 1005u16, 1006u16, 1015u16, 2000u16, 5000u16] {
+        expect((try? frame::parse_close(frame::close_payload(code, ""))) is none, f"invalid code {code}");
+    }
+    expect((try? frame::parse_close([3u8])) is none, "one byte");
+    expect((try? frame::parse_close([3u8, 232u8, 0xFFu8])) is none, "reason not UTF-8");
+    expect(frame::close_payload(1000u16, "\u{20AC}".repeat(60)).len() <= 125usize, "reason cut");
+}
+
+async fn echo(ws: WebSocket) {
+    loop {
+        let got = try await ws.recv() catch _ { return; };
+        let m = got ?? { return; };
+        match m {
+            Message::Text(t) => {
+                if t == "close-me" {
+                    let _ = try? await ws.close(4000u16, "asked");
+                    return;
+                }
+                let _ = try? await ws.send_text(t);
+            },
+            Message::Binary(b) => { let _ = try? await ws.send_binary(b); },
+            Message::Close(_, _) => return,
+            _ => {},
+        }
+    }
+}
+
+pub(pkg) async fn ws_handler(req: Request) -> Response {
+    if req.uri.path == "/ws" && ws::is_upgrade(req) {
+        let p: str | none = if ws::offered_protocols(req).contains("chat") { "chat" } else { none };
+        return ws::upgrade(req, echo, p, ws::Config { fragment: 1000usize });
+    }
+    if req.uri.path == "/ws" { return ws::upgrade(req, echo); }
+    Response::text("plain")
+}
+
+fn serve_ws() -> (Server, str) {
+    let s = try! Server::bind("127.0.0.1:0", ws_handler);
+    let a = try! s.local_addr();
+    _ = task::spawn(async {
+        try! await s.run();
+        0
+    });
+    (s, f"{a}")
+}
+
+#[test]
+fn loopback_echo() {
+    task::block_on(async {
+        let (srv, addr) = serve_ws();
+        let c = Client::new();
+        let ws = try! await c.websocket((try! Request::get(f"ws://{addr}/ws")).header("sec-websocket-protocol", "x, chat"));
+        expect(ws.protocol() == "chat", "subprotocol");
+        try! await ws.send_text("hello");
+        expect(try! await ws.recv() == Message::Text("hello"), "text echo");
+        let big: List<u8> = List::with_capacity(100000);
+        for i in 0..100000 { big.push((i % 253) as u8); }
+        try! await ws.send_binary(big);
+        // The server sends it back in 1000-byte fragments.
+        expect(try! await ws.recv() == Message::Binary(big), "binary echo, fragmented");
+        try! await ws.ping(bytes("p"));
+        expect(try! await ws.recv() == Message::Pong(bytes("p")), "pong");
+        try! await ws.send_text("\u{D55C}\u{AE00} \u{1F98B}");
+        expect(try! await ws.recv() == Message::Text("\u{D55C}\u{AE00} \u{1F98B}"), "UTF-8");
+        try! await ws.close();
+        expect(ws.is_closed() && (try! await ws.recv()) is none, "closed");
+        expect((try? await ws.send_text("late")) is none, "send after close");
+        await srv.shutdown();
+    });
+}
+
+#[test]
+fn server_initiated_close_and_fragmented_client() {
+    task::block_on(async {
+        let (srv, addr) = serve_ws();
+        let ws = try! await ws::connect(f"ws://{addr}/ws", ws::Config { fragment: 7usize });
+        expect(ws.protocol() is none, "no subprotocol");
+        try! await ws.send_text("fragmented by the client");
+        expect(try! await ws.recv() == Message::Text("fragmented by the client"), "reassembled");
+        try! await ws.send_text("close-me");
+        expect(try! await ws.recv() == Message::Close(4000u16, "asked"), "server close");
+        expect((try! await ws.recv()) is none, "then none");
+        await srv.shutdown();
+    });
+}
+
+#[test]
+fn handshake_refusals() {
+    task::block_on(async {
+        let (srv, addr) = serve_ws();
+        let base = f"http://{addr}";
+        let plain = await raw(base, "GET /ws HTTP/1.1\r\nHost: a\r\n\r\n");
+        expect(plain.starts_with("HTTP/1.1 426 "), plain);
+        let ver = await raw(base, "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n");
+        expect(ver.starts_with("HTTP/1.1 426 ") && ver.contains("sec-websocket-version: 13"), ver);
+        let key = await raw(base, "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: c2hvcnQ=\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        expect(key.starts_with("HTTP/1.1 400 "), key);
+        let post = await raw(base, "POST /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nContent-Length: 0\r\n\r\n");
+        expect(post.starts_with("HTTP/1.1 405 "), post);
+        // The RFC's example handshake.
+        let ok = await raw(base, "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        expect(ok.starts_with("HTTP/1.1 101 Switching Protocols\r\n") && ok.contains("sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") && ok.contains("upgrade: websocket\r\n"), ok);
+        let e = try { _ = await ws::connect(f"ws://{addr}/other"); 0u32 } catch e: HttpError { e.code };
+        expect(e == 200u32, f"not upgraded: {e}");
+        expect((try? await ws::connect(f"ftp://{addr}/ws")) is none, "scheme");
+        await srv.shutdown();
+    });
+}
+
+/// A raw client: the handshake by hand, then `frames` as they are.
+async fn raw_ws(addr: str, frames: List<u8>) -> List<u8> {
+    let s = try! await std::net::tcp_connect_async(addr);
+    try! await s.write_all_async("GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    try! await s.write_all_async(frames);
+    let back = try! await s.read_to_end_async();
+    try! s.close();
+    let at = back.find("\r\n\r\n") ?? panic("no handshake");
+    back[at + 4:back.len()].to_list()
+}
+
+/// The close code of the first Close frame in `wire`.
+fn close_code(wire: List<u8>) -> u16 {
+    let at = 0usize;
+    while let x: (Frame, bool, usize) = try! frame::decode(wire[at:wire.len()]) {
+        let (f, _, n) = x;
+        if f.opcode == CLOSE { return (try! frame::parse_close(f.payload)).0; }
+        at += n;
+    }
+    0u16
+}
+
+#[test]
+fn server_rejects_protocol_violations() {
+    task::block_on(async {
+        let (srv, addr) = serve_ws();
+        let key: List<u8> = [9u8, 8u8, 7u8, 6u8];
+        let cases = [
+            // (frames, close code expected)
+            (frame::encode(Frame::new(TEXT, bytes("unmasked"))), 1002u16),
+            (frame::encode(Frame::new(TEXT, [0xC3u8, 0x28u8]), key), 1007u16),
+            (frame::encode(Frame::new(CONTINUATION, bytes("x")), key), 1002u16),
+            (frame::encode(Frame { opcode: TEXT, rsv: 4u8, payload: bytes("x") }, key), 1002u16),
+            (frame::encode(Frame::new(CLOSE, [3u8, 0xEDu8]), key), 1002u16),
+        ];
+        for (f, want) in cases {
+            let back = await raw_ws(addr, f);
+            expect(close_code(back) == want, f"want {want}, got {close_code(back)}");
+        }
+        // Two fragments with a ping between, then a clean close.
+        let seq = frame::encode(Frame::new(TEXT, bytes("ab"), false), key);
+        seq.extend(frame::encode(Frame::new(PING, bytes("hi")), key));
+        seq.extend(frame::encode(Frame::new(CONTINUATION, bytes("cd")), key));
+        seq.extend(frame::encode(Frame::new(CLOSE, frame::close_payload(1000u16, "")), key));
+        let back = await raw_ws(addr, seq);
+        let (p, _, n1) = try! frame::decode(back[0:back.len()]) ?? panic("pong");
+        let (t, _, n2) = try! frame::decode(back[n1:back.len()]) ?? panic("echo");
+        expect(p.opcode == PONG && p.payload == bytes("hi"), "pong between fragments");
+        expect(t.opcode == TEXT && t.payload == bytes("abcd"), "reassembled");
+        expect(close_code(back[n1 + n2:back.len()].to_list()) == 1000u16, "close echoed");
+        await srv.shutdown();
+    });
+}
+
+#[test]
+fn message_size_limit() {
+    task::block_on(async {
+        let (srv, addr) = serve_ws();
+        let ws = try! await ws::connect(f"ws://{addr}/ws", ws::Config { max_message: 1000usize });
+        try! await ws.send_binary(List::filled(5000, 1u8));
+        let e = try { _ = await ws.recv(); 0u32 } catch e: HttpError { e.code };
+        expect(e == 1009u32, f"too big: {e}");
+        expect((try! await ws.recv()) is none, "closed after");
+        await srv.shutdown();
+    });
+}

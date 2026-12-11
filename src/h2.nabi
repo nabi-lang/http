@@ -17,7 +17,7 @@ mod fields;
 mod writer;
 
 #[cfg(feature = "http2")]
-pub(pkg) use engine::{serve_conn, ClientConn};
+pub(pkg) use engine::{ClientConn, serve_conn};
 
 /// HTTP/2 settings. Every field has a default.
 #[derive(Clone)]

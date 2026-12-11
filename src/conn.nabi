@@ -1,11 +1,11 @@
 // A buffered TCP or TLS connection with deadlines, shared by HTTP/1.1
 // and HTTP/2.
 
-use pkg::error::{HttpError, ErrorKind};
-use pkg::tls::{Link, Op, In, Side};
+use pkg::error::{ErrorKind, HttpError};
+use pkg::tls::{In, Link, Op, Side};
 use core::future::AsyncFuture;
 use core::io::{IoError, IoErrorKind};
-use std::net::{TcpStream, Shutdown};
+use std::net::{Shutdown, TcpStream};
 
 /// Read granularity.
 const READ_CHUNK: usize = 16384;
@@ -124,6 +124,16 @@ impl Io {
             l: Link => Io { c: l.clone(), st: [fresh()], alpn: self.alpn },
             s: TcpStream => Io { c: try s.try_clone() catch e: IoError { throw io_err(e); }, st: [fresh()], alpn: self.alpn },
         }
+    }
+
+    /// A second handle, as `split`, that takes over the unread bytes:
+    /// the connection is read through it from here on.
+    pub fn detach(self) throws (HttpError) -> Io {
+        let d = try self.split();
+        let b = self.st[0];
+        d.st[0] = Buf { data: b.data[b.at:b.data.len()].to_list(), at: 0usize };
+        self.consume(self.buffered());
+        d
     }
 
     /// Number of unread bytes.

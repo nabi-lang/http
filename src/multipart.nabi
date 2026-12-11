@@ -1,0 +1,377 @@
+//! `multipart/form-data` (RFC 7578): building request bodies with
+//! fields and files, and reading them on the server one part at a time
+//! within size limits.
+//!
+//! ```nabi
+//! let form = http::multipart::Form::new()
+//!     .text("title", "notes")
+//!     .file("upload", "a.txt", "text/plain", "hello".as_bytes().to_list());
+//! let req = (try! http::Request::post("http://127.0.0.1:8080/upload")).multipart(form);
+//! assert((req.headers.get("content-type") ?? "").starts_with("multipart/form-data; boundary="));
+//! ```
+
+use pkg::body::Body;
+use pkg::error::{ErrorKind, HttpError};
+use pkg::headers::{HeaderMap, is_field_value, is_token};
+use pkg::message::Request;
+use pkg::uri::percent_decode;
+
+/// Size limits of a form being read. Every field has a default.
+#[derive(Clone)]
+pub struct Limits {
+    /// Parts in the form.
+    pub max_parts: usize = 1000;
+    /// Bytes of one part's data.
+    pub max_part: usize = 16777216;
+    /// Bytes of one part's header block.
+    pub max_head: usize = 8192;
+    /// Bytes of the whole body.
+    pub max_total: u64 = 67108864u64;
+}
+
+/// One part: a field or a file.
+#[derive(Clone, Debug)]
+pub struct Part {
+    /// The form field's name.
+    pub name: str;
+    /// The file name, for a file.
+    pub filename: str | none = none;
+    pub content_type: str | none = none;
+    /// The part's header fields (read), or extra ones to send.
+    pub headers: HeaderMap;
+    pub data: List<u8>;
+}
+
+impl Part {
+    /// A text field.
+    pub fn field(name: str, value: str) -> Part {
+        Part { name: name, headers: HeaderMap::new(), data: value.as_bytes().to_list() }
+    }
+
+    /// A file.
+    pub fn file(name: str, filename: str, content_type: str, data: List<u8>) -> Part {
+        Part { name: name, filename: filename, content_type: content_type, headers: HeaderMap::new(), data: data }
+    }
+
+    /// Add a header field to send with the part.
+    pub fn header(self, name: str, value: str) -> Part {
+        self.headers.append(name, value);
+        self
+    }
+
+    /// Whether the part is a file (it has a file name).
+    pub fn is_file(self) -> bool { self.filename is str }
+
+    /// The data as UTF-8 text.
+    pub fn text(self) throws (HttpError) -> str {
+        try str::from_utf8(self.data) catch _ { throw bad(f"part {self.name:?} is not UTF-8"); }
+    }
+}
+
+/// A form to send. Copies share the parts.
+pub struct Form {
+    boundary: str;
+    parts: List<Part>;
+}
+
+const BCHARS: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+impl Form {
+    /// An empty form with a random boundary.
+    pub fn new() -> Form {
+        let r = std::random::bytes(24);
+        let b = StrBuf::new();
+        b.push_str("nabi-");
+        let cs = BCHARS.as_bytes();
+        for x in r { b.push(cs[(x % 62u8) as usize] as char); }
+        Form { boundary: b.to_str(), parts: List::new() }
+    }
+
+    /// An empty form with `boundary`: 1 to 70 letters, digits or
+    /// `'()+_,-./:=?` and spaces, not ending in a space.
+    pub fn with_boundary(boundary: str) throws (HttpError) -> Form {
+        if !valid_boundary(boundary) {
+            throw HttpError::new(ErrorKind::Parse, f"invalid boundary {boundary:?}; write 1 to 70 letters, digits or '()+_,-./:=?");
+        }
+        Form { boundary: boundary, parts: List::new() }
+    }
+
+    /// Add a text field.
+    pub fn text(self, name: str, value: str) -> Form { self.part(Part::field(name, value)) }
+
+    /// Add a file.
+    pub fn file(self, name: str, filename: str, content_type: str, data: List<u8>) -> Form {
+        self.part(Part::file(name, filename, content_type, data))
+    }
+
+    pub fn part(self, p: Part) -> Form {
+        self.parts.push(p);
+        self
+    }
+
+    pub fn parts(self) -> List<Part> { self.parts }
+
+    pub fn boundary(self) -> str { self.boundary }
+
+    /// `multipart/form-data; boundary=...`.
+    pub fn content_type(self) -> str { f"multipart/form-data; boundary={self.boundary}" }
+
+    /// The body. Names and file names have `"`, CR and LF escaped as
+    /// `%22`, `%0D`, `%0A`, as browsers do.
+    pub fn to_bytes(self) -> List<u8> {
+        let out: List<u8> = List::new();
+        for p in self.parts {
+            let h = StrBuf::new();
+            h.push_str(f"--{self.boundary}\r\ncontent-disposition: form-data; name=\"{escape(p.name)}\"");
+            if let f: str = p.filename { h.push_str(f"; filename=\"{escape(f)}\""); }
+            h.push_str("\r\n");
+            let ct = p.content_type ?? (if p.filename is str { "application/octet-stream" } else { "" });
+            if !ct.is_empty() { h.push_str(f"content-type: {ct}\r\n"); }
+            for (n, v) in p.headers.entries() {
+                if n != "content-disposition" && n != "content-type" && is_token(n) && is_field_value(v) { h.push_str(f"{n}: {v}\r\n"); }
+            }
+            h.push_str("\r\n");
+            out.extend(h.to_str().as_bytes());
+            out.extend(p.data);
+            out.extend("\r\n".as_bytes());
+        }
+        out.extend(f"--{self.boundary}--\r\n".as_bytes());
+        out
+    }
+}
+
+fn escape(s: str) -> str { s.replace("\"", "%22").replace("\r", "%0D").replace("\n", "%0A") }
+
+fn valid_boundary(b: str) -> bool {
+    if b.is_empty() || b.len() > 70 || b.ends_with(" ") { return false; }
+    for c in b.bytes() {
+        let ok = c >= 0x30u8 && c <= 0x39u8 || c >= 0x41u8 && c <= 0x5Au8 || c >= 0x61u8 && c <= 0x7Au8;
+        if !ok && !"'()+_,-./:=? ".as_bytes().contains(c) { return false; }
+    }
+    true
+}
+
+fn bad(msg: str) -> HttpError { HttpError { kind: ErrorKind::Parse, message: msg, code: 400u32 } }
+
+fn too_large(msg: str) -> HttpError { HttpError { kind: ErrorKind::TooLarge, message: msg, code: 413u32 } }
+
+/// The boundary of a `multipart/form-data` content type.
+///
+/// ```nabi
+/// assert(http::multipart::boundary_of("multipart/form-data; boundary=\"a b\"") == "a b");
+/// assert(http::multipart::boundary_of("text/plain") is none);
+/// ```
+pub fn boundary_of(content_type: str) -> str | none {
+    let (t, params) = content_type.split_once(";") ?? (content_type, "");
+    if t.trim().to_lowercase() != "multipart/form-data" { return none; }
+    for (k, v) in params_of(params) {
+        if k == "boundary" && valid_boundary(v) { return v; }
+    }
+    none
+}
+
+/// `key=value` parameters after a media type or disposition, keys
+/// lowercase, quoted values unescaped.
+fn params_of(s: str) -> List<(str, str)> {
+    let out: List<(str, str)> = List::new();
+    let b = s.as_bytes();
+    let i = 0usize;
+    while i < b.len() {
+        while i < b.len() && (b[i] == 0x20u8 || b[i] == 0x09u8 || b[i] == 0x3Bu8) { i += 1; }
+        let ks = i;
+        while i < b.len() && b[i] != 0x3Du8 && b[i] != 0x3Bu8 { i += 1; }
+        let key = s[ks:i].trim().to_lowercase();
+        if i >= b.len() || b[i] == 0x3Bu8 { continue; }
+        i += 1;
+        while i < b.len() && (b[i] == 0x20u8 || b[i] == 0x09u8) { i += 1; }
+        let v: List<u8> = List::new();
+        if i < b.len() && b[i] == 0x22u8 {
+            i += 1;
+            while i < b.len() && b[i] != 0x22u8 {
+                if b[i] == 0x5Cu8 && i + 1 < b.len() { i += 1; }
+                v.push(b[i]);
+                i += 1;
+            }
+            i += 1;
+        } else {
+            while i < b.len() && b[i] != 0x3Bu8 {
+                v.push(b[i]);
+                i += 1;
+            }
+        }
+        let val = try str::from_utf8(v) catch _ { "" };
+        if !key.is_empty() { out.push((key, val.trim())); }
+    }
+    out
+}
+
+/// A form read from a request body, part by part. Only one part is held
+/// at a time; each is checked against `Limits`.
+pub struct Reader {
+    body: Body;
+    /// `CRLF--boundary`.
+    delim: List<u8>;
+    /// Bytes read and not used yet.
+    buf: List<u8>;
+    /// `[phase, parts, total bytes]`; phase 0: before the first
+    /// boundary, 1: after one, 2: done.
+    st: List<u64>;
+    lim: Limits;
+}
+
+impl Reader {
+    /// A reader of `req`'s form. Throws (400 / 415 in `code`) when the
+    /// content type is not `multipart/form-data` with a boundary.
+    pub fn new(req: Request, limits: Limits | none = none) throws (HttpError) -> Reader {
+        let ct = req.headers.get("content-type") ?? "";
+        let b = boundary_of(ct) ?? {
+            if !ct.to_lowercase().starts_with("multipart/form-data") {
+                throw HttpError { kind: ErrorKind::Parse, message: "not a multipart/form-data request; send Content-Type: multipart/form-data; boundary=...", code: 415u32 };
+            }
+            throw bad("multipart/form-data without a valid boundary");
+        };
+        Reader::from_body(req.body, b, limits)
+    }
+
+    /// A reader of `body` with `boundary`.
+    pub fn from_body(body: Body, boundary: str, limits: Limits | none = none) -> Reader {
+        let d = "\r\n--".as_bytes().to_list();
+        d.extend(boundary.as_bytes());
+        // A virtual CRLF: the first boundary then looks like the others.
+        let st: List<u64> = [0u64, 0u64, 0u64];
+        Reader { body: body, delim: d, buf: "\r\n".as_bytes().to_list(), st: st, lim: limits ?? Limits {} }
+    }
+
+    /// Read more of the body into `buf`; `false` at its end.
+    async fn more(self) throws (HttpError) -> bool {
+        match try await self.body.chunk() {
+            b: List<u8> => {
+                self.st[2] = self.st[2] + b.len() as u64;
+                if self.st[2] > self.lim.max_total { throw too_large("multipart body too large"); }
+                self.buf.extend(b);
+                true
+            },
+            none => false,
+        }
+    }
+
+    /// The offset of `needle` in `buf` at or after `from`, reading as
+    /// needed; throws `TooLarge` when more than `max` bytes from `from`
+    /// hold none.
+    async fn find(self, needle: List<u8>, from: usize, max: usize, what: str) throws (HttpError) -> usize {
+        let scan = from;
+        loop {
+            if let i: usize = self.buf[scan:self.buf.len()].find(needle) {
+                if scan + i - from > max { throw too_large(f"multipart {what} too large"); }
+                return scan + i;
+            }
+            if self.buf.len() - from > max + needle.len() { throw too_large(f"multipart {what} too large"); }
+            if self.buf.len() >= needle.len() { scan = (self.buf.len() - needle.len() + 1).max(from); }
+            if !(try await self.more()) { throw bad("multipart body ends before its closing boundary"); }
+        }
+    }
+
+    /// Make `n` bytes available; `false` if the body ends first.
+    async fn need(self, n: usize) throws (HttpError) -> bool {
+        while self.buf.len() < n {
+            if !(try await self.more()) { return false; }
+        }
+        true
+    }
+
+    fn drop_front(self, n: usize) { _ = self.buf.drain(0..n); }
+
+    /// The next part, or `none` after the closing boundary. Throws
+    /// `Parse` (code 400) on a malformed body, `TooLarge` (code 413) past
+    /// a limit.
+    pub async fn next(self) throws (HttpError) -> Part | none {
+        if self.st[0] == 2u64 { return none; }
+        let dl = self.delim.len();
+        if self.st[0] == 0u64 {
+            // The preamble is dropped as it comes.
+            loop {
+                if let i: usize = self.buf.find(self.delim) {
+                    self.drop_front(i + dl);
+                    break;
+                }
+                if self.buf.len() > dl { self.drop_front(self.buf.len() - dl); }
+                if !(try await self.more()) { throw bad("multipart body has no boundary"); }
+            }
+            self.st[0] = 1u64;
+        }
+        // After a boundary: `--` ends the form, else padding and CRLF.
+        if !(try await self.need(2)) { throw bad("multipart body ends after a boundary"); }
+        if self.buf[0] == 0x2Du8 && self.buf[1] == 0x2Du8 {
+            self.st[0] = 2u64;
+            return none;
+        }
+        let at = try await self.find("\r\n".as_bytes().to_list(), 0, 256, "boundary line");
+        for i in 0..at {
+            if self.buf[i] != 0x20u8 && self.buf[i] != 0x09u8 { throw bad("junk after a multipart boundary"); }
+        }
+        if self.st[1] >= self.lim.max_parts as u64 { throw too_large("too many multipart parts"); }
+        self.st[1] = self.st[1] + 1u64;
+        // The header block ends at CRLF CRLF counted from that CRLF.
+        let he = try await self.find("\r\n\r\n".as_bytes().to_list(), at, self.lim.max_head, "part header");
+        let headers = if he == at { HeaderMap::new() } else { try part_headers(self.buf[at + 2:he].to_list()) };
+        self.drop_front(he + 4);
+        let de = try await self.find(self.delim, 0, self.lim.max_part, "part");
+        let data = self.buf[0:de].to_list();
+        self.drop_front(de + dl);
+        let (name, filename) = try disposition(headers.get("content-disposition") ?? "");
+        Part { name: name, filename: filename, content_type: headers.get("content-type"), headers: headers, data: data }
+    }
+}
+
+/// A part's header fields.
+fn part_headers(block: List<u8>) throws (HttpError) -> HeaderMap {
+    let text = try str::from_utf8(block) catch _ { throw bad("multipart part header is not UTF-8"); };
+    let h = HeaderMap::new();
+    for line in text.split("\r\n") {
+        let (n, v) = line.split_once(":") ?? { throw bad(f"invalid multipart header line {line:?}"); };
+        if !is_token(n) { throw bad(f"invalid multipart header name {n:?}"); }
+        let val = v.trim();
+        if !is_field_value(val) { throw bad(f"invalid value for multipart header {n}"); }
+        h.append(n, val);
+    }
+    h
+}
+
+/// The field name and file name of a `Content-Disposition: form-data`.
+fn disposition(v: str) throws (HttpError) -> (str, str | none) {
+    let (t, params) = v.split_once(";") ?? (v, "");
+    if t.trim().to_lowercase() != "form-data" { throw bad("multipart part without Content-Disposition: form-data"); }
+    let name: str | none = none;
+    let file: str | none = none;
+    let file_ext: str | none = none;
+    for (k, val) in params_of(params) {
+        if k == "name" {
+            name = val;
+        } else if k == "filename" {
+            file = val;
+        } else if k == "filename*" {
+            // RFC 5987: charset'language'percent-encoded
+            let parts: List<str> = val.split("'").collect();
+            if parts.len() == 3 && parts[0].to_lowercase() == "utf-8" { file_ext = try? percent_decode(parts[2]); }
+        }
+    }
+    let n = name ?? { throw bad("multipart part without a name"); };
+    (n, file_ext ?? file)
+}
+
+/// Every part of `req`'s form, each within `limits`.
+///
+/// ```nabi,norun
+/// async fn upload(req: http::Request) -> http::Response {
+///     let parts = try await http::multipart::parse(req) catch e: http::HttpError {
+///         return http::Response::text(e.message).with_status(http::StatusCode::BAD_REQUEST);
+///     };
+///     http::Response::text(f"{parts.len()} parts")
+/// }
+/// ```
+pub async fn parse(req: Request, limits: Limits | none = none) throws (HttpError) -> List<Part> {
+    let r = try Reader::new(req, limits);
+    let out: List<Part> = List::new();
+    while let p: Part = try await r.next() { out.push(p); }
+    out
+}

@@ -4,8 +4,10 @@ use pkg::body::Body;
 use pkg::error::HttpError;
 use pkg::headers::HeaderMap;
 use pkg::method::Method;
+use pkg::multipart::Form;
 use pkg::status::StatusCode;
 use pkg::uri::{Uri, form_encode};
+use pkg::ws::Upgrade;
 
 /// The protocol a message travelled over.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -72,6 +74,12 @@ impl Request {
         self.with_body(Body::from_str(s))
     }
 
+    /// A `multipart/form-data` body: fields and files.
+    pub fn multipart(self, form: Form) -> Request {
+        self.headers.insert("content-type", form.content_type());
+        self.with_body(Body::from_bytes(form.to_bytes()))
+    }
+
     /// A form body (`application/x-www-form-urlencoded`).
     pub fn form(self, pairs: List<(str, str)>) -> Request {
         self.headers.insert("content-type", "application/x-www-form-urlencoded");
@@ -85,6 +93,8 @@ pub struct Response {
     pub version: Version = Version::Http11;
     pub headers: HeaderMap;
     pub body: Body;
+    /// Set by `ws::upgrade`: the session to run after a 101.
+    pub(pkg) upgrade: Upgrade | none = none;
 }
 
 impl Response {

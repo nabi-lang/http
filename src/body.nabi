@@ -1,6 +1,6 @@
 //! Message bodies: a stream of byte chunks over a channel.
 
-use pkg::error::{HttpError, ErrorKind};
+use pkg::error::{ErrorKind, HttpError};
 
 /// A piece of a body, or the error that ended it.
 pub(pkg) type Chunk = List<u8> | HttpError;

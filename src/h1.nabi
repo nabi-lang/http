@@ -12,10 +12,10 @@ use pkg::body::Chunk;
 #[cfg(feature = "http1")]
 use pkg::conn::{Io, deadline_in};
 #[cfg(any(feature = "http1", feature = "http2"))]
-use pkg::error::{HttpError, ErrorKind};
+use pkg::error::{ErrorKind, HttpError};
 use pkg::headers::HeaderMap;
 #[cfg(feature = "http1")]
-use pkg::headers::{is_token, is_field_value};
+use pkg::headers::{is_field_value, is_token};
 use pkg::message::Version;
 use pkg::method::Method;
 #[cfg(any(feature = "http1", feature = "http2"))]

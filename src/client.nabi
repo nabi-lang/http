@@ -4,13 +4,14 @@
 use pkg::body::Body;
 #[cfg(feature = "http1")]
 use pkg::body::Chunk;
-use pkg::conn::{Io, dial, start_tls, deadline_in, earlier};
-use pkg::error::{HttpError, ErrorKind};
+use pkg::conn::{Io, deadline_in, dial, earlier, start_tls};
+use pkg::encoding;
+use pkg::error::{ErrorKind, HttpError};
 #[cfg(feature = "http1")]
 use pkg::h1;
 use pkg::h1::Limits;
 #[cfg(feature = "http1")]
-use pkg::h1::{Framing, Pumped, PumpOpts};
+use pkg::h1::{Framing, PumpOpts, Pumped};
 use pkg::h2;
 #[cfg(feature = "http1")]
 use pkg::headers::HeaderMap;
@@ -20,6 +21,8 @@ use pkg::server::{H2, alpn};
 #[cfg(feature = "http1")]
 use pkg::status::StatusCode;
 use pkg::tls::Side;
+#[cfg(feature = "http1")]
+use pkg::ws;
 use core::sync::Frozen;
 use std::net::tls;
 
@@ -45,6 +48,11 @@ pub struct ClientConfig {
     pub user_agent: str | none = "nabi-http/0.2";
     pub limits: Limits = Limits {};
     pub h2: h2::Config = h2::Config {};
+    /// Send `Accept-Encoding: gzip, deflate` when a request has no
+    /// `Accept-Encoding`, and decode such responses as they are read
+    /// (`Content-Encoding` and `Content-Length` are then removed). A
+    /// request that sets `Accept-Encoding` itself gets the body as sent.
+    pub decompress: bool = true;
 }
 
 struct Pooled {
@@ -136,6 +144,15 @@ impl Client {
 
     /// One request / response, no redirects.
     pub async fn send_once(self, req: Request) throws (HttpError) -> Response {
+        let auto = self.cfg.decompress && !req.headers.contains("accept-encoding");
+        if auto { req.headers.append("accept-encoding", encoding::SUPPORTED); }
+        let head = req.method == Method::HEAD;
+        let resp = try await self.exchange(req);
+        if auto && !head { return encoding::decompress_response(resp); }
+        resp
+    }
+
+    async fn exchange(self, req: Request) throws (HttpError) -> Response {
         let u = req.uri;
         let secure = u.scheme == "https";
         if !secure && u.scheme != "http" { throw HttpError::new(ErrorKind::Unsupported, f"unsupported scheme {u.scheme:?}"); }
@@ -228,6 +245,48 @@ impl Client {
     async fn start_h2(self, io: Io, _key: str, _req: Request, _deadline: Instant | none) throws (HttpError) -> Response {
         io.close();
         throw HttpError::new(ErrorKind::Unsupported, "HTTP/2 needs the `http2` feature");
+    }
+
+    /// Open a WebSocket with the GET request `req` to a `ws://` or
+    /// `wss://` URL (`http://` / `https://` work too). Its headers go
+    /// along (`Sec-WebSocket-Protocol` offers subprotocols, cookies,
+    /// authorization); `timeout` bounds the handshake. `wss` uses this
+    /// client's TLS settings and always speaks HTTP/1.1.
+    ///
+    /// ```nabi,norun
+    /// async fn main() throws {
+    ///     let c = http::Client::new();
+    ///     let req = (try http::Request::get("ws://127.0.0.1:8080/chat")).header("sec-websocket-protocol", "chat.v1");
+    ///     let ws = try await c.websocket(req);
+    ///     try await ws.send_text("hi");
+    ///     try await ws.close();
+    /// }
+    /// ```
+    #[cfg(feature = "http1")]
+    pub async fn websocket(self, req: Request, cfg: ws::Config | none = none) throws (HttpError) -> ws::WebSocket {
+        let u = req.uri;
+        let scheme = u.scheme.to_lowercase();
+        let secure = scheme == "wss" || scheme == "https";
+        if !secure && scheme != "ws" && scheme != "http" {
+            throw HttpError::new(ErrorKind::Unsupported, f"unsupported scheme {u.scheme:?} for a WebSocket; write ws:// or wss://");
+        }
+        if req.method != Method::GET { throw HttpError::new(ErrorKind::Unsupported, "a WebSocket opens with GET; build the request with Request::get"); }
+        let host = u.host ?? { throw HttpError::new(ErrorKind::Parse, f"no host in {u}"); };
+        let port = u.port ?? (if secure { 443u16 } else { 80u16 });
+        let deadline = deadline_in(self.cfg.timeout);
+        let cd = earlier(deadline, deadline_in(self.cfg.connect_timeout));
+        let s = try await dial(host, port, cd);
+        let io = if secure {
+            let tc = try self.tls_config() catch e: HttpError {
+                let _ = try? s.close();
+                throw e;
+            };
+            tc.alpn_protocols = alpn(false);
+            try await start_tls(s, Side::Client(host, tc), cd)
+        } else {
+            Io::new(s)
+        };
+        try await ws::handshake(io, req, self.cfg.user_agent, self.cfg.limits, cfg ?? ws::Config {}, deadline)
     }
 
     /// A connection's own copy of the TLS settings; the session cache

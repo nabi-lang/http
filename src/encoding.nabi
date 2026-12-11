@@ -1,0 +1,391 @@
+//! Content-Encoding (RFC 9110 8.4): gzip and deflate bodies, through
+//! the `compress` package.
+//!
+//! The client asks for compressed responses and decodes them unless
+//! `ClientConfig::decompress` is off. A server compresses responses
+//! when `ServerConfig::compression` is set, or a handler calls
+//! `compress_response` itself.
+
+use pkg::body::{Body, BodyWriter};
+use pkg::error::{ErrorKind, HttpError};
+use pkg::headers::HeaderMap;
+use pkg::message::Response;
+use pkg::method::Method;
+use compress::{CompressError, Level};
+use core::convert::AsBytes;
+use core::io::{Close, IoError, IoErrorKind};
+
+/// The codings this package encodes and decodes, in preference order.
+pub const SUPPORTED: str = "gzip, deflate";
+
+/// Response compression settings.
+#[derive(Clone)]
+pub struct Compression {
+    /// 1 (fastest) to 9 (smallest).
+    pub level: u32 = 6u32;
+    /// Bodies of a known length below this stay as they are.
+    pub min_size: u64 = 1024u64;
+}
+
+/// A coding name as this package knows it (`gzip` for `x-gzip`), or
+/// `none` for one it does not.
+pub fn coding_of(name: str) -> str | none {
+    let n = name.trim().to_lowercase();
+    if n == "gzip" || n == "x-gzip" { return "gzip"; }
+    if n == "deflate" { return "deflate"; }
+    none
+}
+
+/// The coding to answer an `Accept-Encoding` value with: `gzip` or
+/// `deflate` by their q-values (gzip on a tie), or `none` for identity.
+///
+/// ```nabi
+/// assert(http::encoding::negotiate("deflate, gzip;q=0.5") == "deflate");
+/// assert(http::encoding::negotiate("br, *;q=0.1") == "gzip");
+/// assert(http::encoding::negotiate("gzip;q=0, identity") is none);
+/// ```
+pub fn negotiate(accept: str) -> str | none {
+    let gz: i32 = -1;
+    let df: i32 = -1;
+    let star: i32 = -1;
+    for item in accept.split(",") {
+        let parts: List<str> = item.split(";").collect();
+        let name = parts[0].trim().to_lowercase();
+        if name.is_empty() { continue; }
+        let q = 1000;
+        for i in 1..parts.len() {
+            if let (k, v) = parts[i].split_once("=") ?? ("", "") {
+                if k.trim().to_lowercase() == "q" { q = qvalue(v.trim()); }
+            }
+        }
+        if name == "gzip" || name == "x-gzip" {
+            gz = gz.max(q);
+        } else if name == "deflate" {
+            df = df.max(q);
+        } else if name == "*" {
+            star = star.max(q);
+        }
+    }
+    if gz < 0 { gz = star; }
+    if df < 0 { df = star; }
+    if gz > 0 && gz >= df { return "gzip"; }
+    if df > 0 { return "deflate"; }
+    none
+}
+
+/// A q-value in thousandths; an invalid one counts as 0.
+fn qvalue(s: str) -> i32 {
+    let b = s.as_bytes();
+    if b.is_empty() || b[0] != 0x30u8 && b[0] != 0x31u8 { return 0; }
+    let v = ((b[0] - 0x30u8) as i32) * 1000;
+    if b.len() > 1 {
+        if b[1] != 0x2Eu8 || b.len() > 5 { return 0; }
+        let scale = 100;
+        for i in 2..b.len() {
+            if b[i] < 0x30u8 || b[i] > 0x39u8 { return 0; }
+            v += ((b[i] - 0x30u8) as i32) * scale;
+            scale /= 10;
+        }
+    }
+    v.min(1000)
+}
+
+/// Whether a `Content-Type` is worth compressing: text, JSON, XML,
+/// JavaScript, SVG, wasm.
+pub fn compressible(content_type: str) -> bool {
+    let t = (content_type.split_once(";") ?? (content_type, "")).0.trim().to_lowercase();
+    t.starts_with("text/") || t.ends_with("/json") || t.ends_with("+json") || t.ends_with("/xml") || t.ends_with("+xml")
+        || t == "application/javascript" || t == "application/wasm" || t == "image/svg+xml"
+}
+
+/// `data` encoded with `coding` (`gzip` or `deflate`, the zlib format
+/// RFC 9110 names so).
+///
+/// ```nabi
+/// let z = try! http::encoding::encode("hello".as_bytes().to_list(), "gzip");
+/// assert(try! http::encoding::decode(z, "gzip") == "hello".as_bytes().to_list());
+/// ```
+pub fn encode(data: List<u8>, coding: str, level: u32 = 6u32) throws (HttpError) -> List<u8> {
+    let c = try known(coding);
+    encode_bytes(data, c, level)
+}
+
+fn encode_bytes(data: List<u8>, c: u8, level: u32) -> List<u8> {
+    let lv = Level::new(level.min(9u32));
+    if c == GZIP { return compress::gzip::encode(data, lv); }
+    compress::zlib::encode(data, lv)
+}
+
+/// `data` decoded from `coding`; throws `TooLarge` past `limit` bytes of
+/// output. `deflate` takes the zlib format and, as browsers do, a raw
+/// DEFLATE stream.
+pub fn decode(data: List<u8>, coding: str, limit: u64 = u64::MAX) throws (HttpError) -> List<u8> {
+    let c = try known(coding);
+    try {
+        if c == GZIP { return compress::gzip::decode(data, limit); }
+        if is_zlib(data[0:data.len()]) { return compress::zlib::decode(data, limit); }
+        compress::deflate::decode(data, limit)
+    } catch e: CompressError { throw decode_err(coding, e.kind == compress::ErrorKind::Limit, e.msg); }
+}
+
+const GZIP: u8 = 1u8;
+const DEFLATE: u8 = 2u8;
+
+fn known(coding: str) throws (HttpError) -> u8 {
+    match coding_of(coding) {
+        c: str => if c == "gzip" { GZIP } else { DEFLATE },
+        none => throw HttpError::new(ErrorKind::Unsupported, f"unsupported content coding {coding:?}; write gzip or deflate"),
+    }
+}
+
+/// A zlib header (RFC 1950): method 8, a window up to 32K, the check
+/// bits right.
+fn is_zlib(b: Slice<u8>) -> bool {
+    b.len() >= 2 && (b[0] & 0x0Fu8) == 8u8 && (b[0] >> 4u8) <= 7u8 && ((b[0] as u32) * 256u32 + b[1] as u32) % 31u32 == 0u32
+}
+
+fn decode_err(coding: str, limit: bool, msg: str) -> HttpError {
+    if limit { return HttpError::new(ErrorKind::TooLarge, f"decoded {coding} body too large"); }
+    HttpError::new(ErrorKind::Parse, f"invalid {coding} body: {msg}")
+}
+
+/// The bytes a body handed in so far, read by a decoder. Copies share
+/// the state; with nothing queued a read fails with `WouldBlock` until
+/// more comes or `end`.
+struct Feed {
+    q: List<List<u8>>;
+    /// `[offset in q[0], ended]`.
+    st: List<usize>;
+}
+
+impl Feed {
+    fn new() -> Feed {
+        let st: List<usize> = [0usize, 0usize];
+        Feed { q: List::new(), st: st }
+    }
+
+    fn push(self, b: List<u8>) {
+        if !b.is_empty() { self.q.push(b); }
+    }
+
+    fn end(self) { self.st[1] = 1usize; }
+}
+
+impl Read for Feed {
+    fn read(ref self, buf: SliceMut<u8>) throws (IoError) -> usize {
+        if self.q.is_empty() {
+            if self.st[1] == 1usize { return 0; }
+            throw IoError::new(IoErrorKind::WouldBlock, "more input needed");
+        }
+        let b = self.q[0];
+        let at = self.st[0];
+        let k = (b.len() - at).min(buf.len());
+        buf[0:k].copy_from_slice(b[at:at + k]);
+        if at + k == b.len() {
+            self.q.remove(0);
+            self.st[0] = 0usize;
+        } else {
+            self.st[0] = at + k;
+        }
+        k
+    }
+}
+
+/// Where an encoder's output collects. Copies share it.
+struct Sink {
+    out: List<u8>;
+}
+
+impl Write for Sink {
+    fn write<B: AsBytes>(ref self, buf: B) throws (IoError) -> usize {
+        let s = buf.byte_slice();
+        self.out.extend(s);
+        s.len()
+    }
+
+    fn flush(ref self) throws (IoError) {}
+}
+
+impl Close for Sink {
+    fn close(self) throws (IoError) { if self.out.len() == usize::MAX { throw IoError::new(IoErrorKind::Other, "full"); } }
+}
+
+/// `body` decoded from `coding` as it is read (a task decodes it).
+pub fn decode_body(body: Body, coding: str) throws (HttpError) -> Body {
+    let c = try known(coding);
+    if body.is_empty() { return body; }
+    decode_stream(body, c, coding)
+}
+
+/// A decoding task over the non-empty `body`.
+fn decode_stream(body: Body, c: u8, coding: str) -> Body {
+    let (w, out) = Body::channel();
+    _ = task::spawn(run_decode(body, w, c, coding));
+    out
+}
+
+async fn run_decode(src: Body, w: BodyWriter, c: u8, name: str) -> i32 {
+    let feed = Feed::new();
+    if c == GZIP {
+        await pump_decode(compress::gzip::Decoder::new(feed), feed, src, w, name);
+        return 0;
+    }
+    // deflate: zlib unless the first two bytes are no zlib header.
+    let head: List<u8> = List::new();
+    while head.len() < 2 {
+        match try await src.chunk() catch e: HttpError {
+            await w.fail(e);
+            return 0;
+        } {
+            b: List<u8> => {
+                head.extend(b);
+                feed.push(b);
+            },
+            none => break,
+        }
+    }
+    if is_zlib(head[0:head.len()]) {
+        await pump_decode(compress::zlib::Decoder::new(feed), feed, src, w, name);
+    } else {
+        await pump_decode(compress::deflate::Decoder::new(feed), feed, src, w, name);
+    }
+    0
+}
+
+/// Read `dec`, feeding it from `src` whenever it runs dry, into `w`.
+async fn pump_decode<D: Read>(dec: D, feed: Feed, src: Body, w: BodyWriter, name: str) {
+    let buf: List<u8> = List::filled(16384, 0u8);
+    loop {
+        let n = try dec.read(buf[0:buf.len()]) catch e: IoError {
+            if e.kind() != IoErrorKind::WouldBlock {
+                await w.fail(decode_err(name, false, e.message()));
+                return;
+            }
+            match try await src.chunk() catch err: HttpError {
+                await w.fail(err);
+                return;
+            } {
+                b: List<u8> => feed.push(b),
+                none => feed.end(),
+            }
+            continue;
+        };
+        if n == 0 { break; }
+        try await w.send(buf[0:n].to_list()) catch _ { return; };
+    }
+    w.finish();
+}
+
+/// `body` encoded with `coding` (`gzip` or `deflate`). A body built
+/// from bytes is encoded at once and keeps a known length; a streamed
+/// one is encoded as it is read, each chunk flushed so none waits for
+/// the next.
+pub fn encode_body(body: Body, coding: str, level: u32 = 6u32) throws (HttpError) -> Body {
+    let c = try known(coding);
+    encode_stream(body, c, level)
+}
+
+fn encode_stream(body: Body, c: u8, level: u32) -> Body {
+    if let full: List<u8> = body.replayable() { return Body::from_bytes(encode_bytes(full, c, level)); }
+    let (w, out) = Body::channel();
+    let lv = Level::new(level.min(9u32));
+    let sink = Sink { out: List::new() };
+    if c == GZIP {
+        _ = task::spawn(pump_encode(compress::gzip::Encoder::new(sink, lv), sink, body, w));
+    } else {
+        _ = task::spawn(pump_encode(compress::zlib::Encoder::new(sink, lv), sink, body, w));
+    }
+    out
+}
+
+async fn pump_encode<E: Write + Close>(enc: E, sink: Sink, src: Body, w: BodyWriter) -> i32 {
+    loop {
+        let c = try await src.chunk() catch e: HttpError {
+            await w.fail(e);
+            return 0;
+        };
+        match c {
+            b: List<u8> => {
+                let ok = try {
+                    _ = enc.write(b);
+                    enc.flush();
+                    true
+                } catch _ { false };
+                if !ok {
+                    await w.fail(HttpError::new(ErrorKind::Io, "compression failed"));
+                    return 0;
+                }
+            },
+            none => break,
+        }
+        if !(await drain(sink, w)) { return 0; }
+    }
+    try enc.close() catch _ {
+        await w.fail(HttpError::new(ErrorKind::Io, "compression failed"));
+        return 0;
+    };
+    if await drain(sink, w) { w.finish(); }
+    0
+}
+
+/// Send what the encoder wrote; `false` when the reader is gone.
+async fn drain(sink: Sink, w: BodyWriter) -> bool {
+    if sink.out.is_empty() { return true; }
+    let b = sink.out.clone();
+    sink.out.clear();
+    try await w.send(b) catch _ { return false; };
+    true
+}
+
+/// `resp` compressed for a request with `method` and `Accept-Encoding`
+/// `accept`, when that is worth it and allowed: a 2xx other than 204
+/// and 206, a compressible `Content-Type`, no `Content-Encoding` or
+/// `Cache-Control: no-transform` yet, a body of at least `min_size`
+/// bytes (or of unknown length). Adds `Vary: accept-encoding` and turns
+/// a strong `ETag` weak.
+///
+/// ```nabi
+/// let r = http::Response::text("x".repeat(2000));
+/// let z = http::encoding::compress_response(http::Method::GET, "gzip", r, http::encoding::Compression {});
+/// assert(z.headers.get("content-encoding") == "gzip" && z.headers.get("vary") == "accept-encoding");
+/// ```
+pub fn compress_response(method: Method, accept: str | none, resp: Response, c: Compression) -> Response {
+    let code = resp.status.as_u16();
+    if method == Method::HEAD || code < 200u16 || code >= 300u16 || code == 204u16 || code == 206u16 { return resp; }
+    let h = resp.headers;
+    if h.contains("content-encoding") || h.contains("content-range") || h.has_token("cache-control", "no-transform") { return resp; }
+    if !compressible(h.get("content-type") ?? "") { return resp; }
+    if resp.body.is_empty() { return resp; }
+    if let n: u64 = resp.body.len() {
+        if n < c.min_size { return resp; }
+    }
+    if !h.has_token("vary", "accept-encoding") && !h.has_token("vary", "*") { h.append("vary", "accept-encoding"); }
+    let coding = negotiate(accept ?? "") ?? { return resp; };
+    resp.body = encode_stream(resp.body, if coding == "gzip" { GZIP } else { DEFLATE }, c.level);
+    h.insert("content-encoding", coding);
+    h.remove("content-length");
+    if let t: str = h.get("etag") {
+        if t.starts_with("\"") { h.insert("etag", "W/" + t); }
+    }
+    resp
+}
+
+/// Decode `resp`'s body in place when its `Content-Encoding` is gzip or
+/// deflate; the encoding and length fields go, as the body is no longer
+/// encoded. Other codings are left as they are.
+pub fn decompress_response(resp: Response) -> Response {
+    let ce = resp.headers.get("content-encoding") ?? { return resp; };
+    let c = coding_of(ce) ?? { return resp; };
+    if resp.body.is_empty() { return resp; }
+    resp.body = decode_stream(resp.body, if c == "gzip" { GZIP } else { DEFLATE }, c);
+    resp.headers.remove("content-encoding");
+    resp.headers.remove("content-length");
+    resp
+}
+
+/// Every `Accept-Encoding` value of `h`, joined.
+pub(pkg) fn accept_of(h: HeaderMap) -> str | none {
+    let all = h.get_all("accept-encoding");
+    if all.is_empty() { return none; }
+    all.join(", ")
+}
