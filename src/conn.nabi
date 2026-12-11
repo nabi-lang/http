@@ -1,11 +1,11 @@
 // A buffered TCP or TLS connection with deadlines, shared by HTTP/1.1
 // and HTTP/2.
 
-use pkg::error::{HttpError, ErrorKind};
-use pkg::tls::{Link, Op, In, Side};
+use pkg::error::{ErrorKind, HttpError};
+use pkg::tls::{In, Link, Op, Side};
 use core::future::AsyncFuture;
 use core::io::{IoError, IoErrorKind};
-use std::net::{TcpStream, Shutdown};
+use std::net::{Shutdown, TcpStream};
 
 /// Read granularity.
 const READ_CHUNK: usize = 16384;

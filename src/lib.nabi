@@ -19,13 +19,13 @@ mod tls;
 
 pub use body::{Body, BodyWriter};
 pub use client::{Client, ClientConfig, get};
-pub use cookie::{SetCookie, parse_cookie_header, cookie_header};
-pub use error::{HttpError, ErrorKind};
+pub use cookie::{SetCookie, cookie_header, parse_cookie_header};
+pub use error::{ErrorKind, HttpError};
 pub use headers::HeaderMap;
 pub use message::{Request, Response, Version};
 pub use method::Method;
 #[cfg(feature = "tls")]
 pub use server::serve_tls;
-pub use server::{Server, ServerConfig, Handler, serve};
+pub use server::{Handler, Server, ServerConfig, serve};
 pub use status::StatusCode;
-pub use uri::{Uri, percent_encode, percent_decode, percent_decode_bytes, form_encode, form_decode};
+pub use uri::{Uri, form_decode, form_encode, percent_decode, percent_decode_bytes, percent_encode};

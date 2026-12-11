@@ -6,13 +6,13 @@
 
 use pkg::body::{Body, Chunk};
 use pkg::conn::{Io, Tx, deadline_in, left};
-use pkg::error::{HttpError, ErrorKind};
+use pkg::error::{ErrorKind, HttpError};
 use pkg::h1::recv_within;
 use pkg::h2::Config;
 use pkg::h2::fields::*;
 use pkg::h2::frame;
+use pkg::h2::frame::{CANCEL, COMPRESSION_ERROR, ENHANCE_YOUR_CALM, FLOW_CONTROL_ERROR, FRAME_SIZE_ERROR, INTERNAL_ERROR, NO_ERROR, PROTOCOL_ERROR, REFUSED_STREAM, STREAM_CLOSED};
 use pkg::h2::frame::{Frame, conn_err, u32_at};
-use pkg::h2::frame::{PROTOCOL_ERROR, FLOW_CONTROL_ERROR, STREAM_CLOSED, FRAME_SIZE_ERROR, REFUSED_STREAM, CANCEL, INTERNAL_ERROR, NO_ERROR, COMPRESSION_ERROR, ENHANCE_YOUR_CALM};
 use pkg::h2::hpack::Decoder;
 use pkg::h2::writer;
 use pkg::h2::writer::Cmd;

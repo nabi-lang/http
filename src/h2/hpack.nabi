@@ -1,6 +1,6 @@
 // HPACK (RFC 7541): header compression for HTTP/2.
 
-use pkg::error::{HttpError, ErrorKind};
+use pkg::error::{ErrorKind, HttpError};
 use pkg::h2::huffman;
 use pkg::uri::utf8_lossy;
 

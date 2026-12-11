@@ -4,13 +4,13 @@
 use pkg::body::Body;
 #[cfg(feature = "http1")]
 use pkg::body::Chunk;
-use pkg::conn::{Io, dial, start_tls, deadline_in, earlier};
-use pkg::error::{HttpError, ErrorKind};
+use pkg::conn::{Io, deadline_in, dial, earlier, start_tls};
+use pkg::error::{ErrorKind, HttpError};
 #[cfg(feature = "http1")]
 use pkg::h1;
 use pkg::h1::Limits;
 #[cfg(feature = "http1")]
-use pkg::h1::{Framing, Pumped, PumpOpts};
+use pkg::h1::{Framing, PumpOpts, Pumped};
 use pkg::h2;
 #[cfg(feature = "http1")]
 use pkg::headers::HeaderMap;

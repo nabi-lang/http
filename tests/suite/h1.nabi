@@ -1,7 +1,7 @@
 // HTTP/1.1: head parsing, smuggling cases, loopback client and server.
 
 use pkg::*;
-use pkg::h1::{Limits, Framing, parse_request_head, parse_response_head, request_framing, response_framing};
+use pkg::h1::{Framing, Limits, parse_request_head, parse_response_head, request_framing, response_framing};
 use pkg::tests::suite::expect;
 use std::net::Shutdown;
 

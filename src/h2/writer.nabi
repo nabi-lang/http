@@ -4,7 +4,7 @@
 
 use pkg::conn::{Io, deadline_in};
 use pkg::h2::frame;
-use pkg::h2::frame::{Prio, MAX_WINDOW, FLOW_CONTROL_ERROR};
+use pkg::h2::frame::{FLOW_CONTROL_ERROR, MAX_WINDOW, Prio};
 use pkg::h2::hpack::Encoder;
 
 pub(pkg) enum Cmd {
