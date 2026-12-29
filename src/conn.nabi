@@ -14,6 +14,8 @@ struct Buf {
     data: List<u8>;
     /// Start of the unread bytes in `data`.
     at: usize;
+    /// What a read of the socket fills, made by the first and used again.
+    scratch: List<u8>;
 }
 
 /// A connection plus the bytes read from it and not consumed yet. It has
@@ -34,9 +36,7 @@ pub(pkg) fn io_err(e: IoError) -> HttpError {
 
 /// `n` zero bytes, a read buffer.
 pub(pkg) fn zeroed(n: usize) -> List<u8> {
-    let out: List<u8> = List::with_capacity(n);
-    for _ in 0..n { out.push(0u8); }
-    out
+    List::filled(n, 0u8)
 }
 
 #[cfg(feature = "http2")]
@@ -95,7 +95,7 @@ pub(pkg) async fn start_tls(s: TcpStream, side: Side, deadline: Instant | none) 
     }
 }
 
-fn fresh() -> Buf { Buf { data: List::new(), at: 0usize } }
+fn fresh() -> Buf { Buf { data: List::new(), at: 0usize, scratch: List::new() } }
 
 async fn start_res(s: TcpStream, side: Side) -> Result<Link | str, IoError> {
     try Result::Ok(await pkg::tls::start(s, side)) catch e: IoError { Result::Err(e) }
@@ -131,7 +131,7 @@ impl Io {
     pub fn detach(self) throws (HttpError) -> Io {
         let d = try self.split();
         let b = self.st[0];
-        d.st[0] = Buf { data: b.data[b.at:b.data.len()].to_list(), at: 0usize };
+        d.st[0] = Buf { data: b.data[b.at:b.data.len()].to_list(), at: 0usize, scratch: List::new() };
         self.consume(self.buffered());
         d
     }
@@ -158,7 +158,7 @@ impl Io {
 
     /// Read more from the socket; `false` at end of stream.
     pub async fn fill(self, deadline: Instant | none) throws (HttpError) -> bool {
-        let scratch = zeroed(READ_CHUNK);
+        let scratch = self.st[0].scratch;
         let n = 0usize;
         match self.c {
             l: Link => match try await recv_in(l, deadline) {
@@ -170,17 +170,23 @@ impl Io {
                 _ => return false,
             },
             s: TcpStream => {
+                if scratch.len() == 0 {
+                    scratch = zeroed(READ_CHUNK);
+                    self.st[0].scratch = scratch;
+                }
                 n = try await read_some(s, scratch, deadline);
                 if n == 0 { return false; }
             },
         }
         let b = self.st[0];
         if b.at == b.data.len() {
-            self.st[0] = Buf { data: scratch[0:n].to_list(), at: 0usize };
+            self.st[0].data = scratch[0:n].to_list();
+            self.st[0].at = 0usize;
         } else if b.at > 0 && b.at * 2 >= b.data.len() {
             let rest = b.data[b.at:b.data.len()].to_list();
             rest.extend(scratch[0:n]);
-            self.st[0] = Buf { data: rest, at: 0usize };
+            self.st[0].data = rest;
+            self.st[0].at = 0usize;
         } else {
             b.data.extend(scratch[0:n]);
         }
