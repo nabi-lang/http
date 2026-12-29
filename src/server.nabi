@@ -104,15 +104,15 @@ pub async fn serve_tls(addr: str, tls_cfg: tls::ServerConfig, handler: Handler) 
 }
 
 enum Accepted {
-    Conn(TcpStream),
+    Conn(TcpStream, SocketAddr),
     Stop,
     Failed(IoError),
 }
 
 async fn accept_one(l: TcpListener) -> Accepted {
     try {
-        let (s, _) = await l.accept_async();
-        Accepted::Conn(s)
+        let (s, peer) = await l.accept_async();
+        Accepted::Conn(s, peer)
     } catch e: IoError { Accepted::Failed(e) }
 }
 
@@ -173,12 +173,12 @@ impl Server {
         while !self.stopping.load() {
             let (_, a) = await task::select([accept_one(l), stop_signal(self.stop_rx)]);
             match a {
-                Accepted::Conn(s) => {
+                Accepted::Conn(s, peer) => {
                     failures = 0;
                     let _ = try? s.set_nodelay(true);
                     let me = self;
                     _ = task::spawn(async {
-                        await me.conn_main(s);
+                        await me.conn_main(s, peer);
                         0
                     });
                 },
@@ -264,7 +264,12 @@ impl Server {
         }
     }
 
-    async fn conn_main(self, s: TcpStream) {
+    async fn conn_main(self, s: TcpStream, peer: SocketAddr) {
+        let inner = self.handler;
+        let h: Handler = |req: Request| {
+            req.peer = peer;
+            inner(req)
+        };
         let id = self.ids.fetch_add(1u64);
         let dup: TcpStream | none = try s.try_clone() catch _ { none };
         self.set_entry(id, ConnEntry { s: dup, idle: true, drain: none });
@@ -288,9 +293,9 @@ impl Server {
             if is_h2 {
                 let (dtx, drx) = channel::<i32>();
                 self.set_drain(id, dtx);
-                await self.serve_h2(io, drx);
+                await self.serve_h2(io, h, drx);
             } else {
-                await self.serve_h1(io, id);
+                await self.serve_h1(io, h, id);
             }
         }
         io.close();
@@ -298,16 +303,16 @@ impl Server {
     }
 
     #[cfg(feature = "http2")]
-    async fn serve_h2(self, io: Io, drain: Receiver<i32>) { await h2::serve_conn(io, self.handler, self.cfg.h2, drain); }
+    async fn serve_h2(self, io: Io, h: Handler, drain: Receiver<i32>) { await h2::serve_conn(io, h, self.cfg.h2, drain); }
 
     #[cfg(not(feature = "http2"))]
-    async fn serve_h2(self, _io: Io, _drain: Receiver<i32>) {}
+    async fn serve_h2(self, _io: Io, _h: Handler, _drain: Receiver<i32>) {}
 
     #[cfg(not(feature = "http1"))]
-    async fn serve_h1(self, _io: Io, _id: u64) {}
+    async fn serve_h1(self, _io: Io, _h: Handler, _id: u64) {}
 
     #[cfg(feature = "http1")]
-    async fn serve_h1(self, io: Io, id: u64) {
+    async fn serve_h1(self, io: Io, h: Handler, id: u64) {
         let cfg = self.cfg;
         loop {
             if !self.mark(id, true) { break; }
@@ -321,7 +326,7 @@ impl Server {
                 none => break,
             };
             _ = self.mark(id, false);
-            let keep = try await self.exchange(io, b) catch e: HttpError {
+            let keep = try await self.exchange(io, h, b) catch e: HttpError {
                 if e.code > 0u32 { let _ = try? await write_error(io, e, cfg); }
                 false
             };
@@ -331,7 +336,7 @@ impl Server {
 
     /// One request / response; whether the connection stays open.
     #[cfg(feature = "http1")]
-    async fn exchange(self, io: Io, block: List<u8>) throws (HttpError) -> bool {
+    async fn exchange(self, io: Io, h: Handler, block: List<u8>) throws (HttpError) -> bool {
         let cfg = self.cfg;
         let head = try h1::parse_request_head(block, cfg.limits);
         let fr = try h1::request_framing(head);
@@ -355,7 +360,6 @@ impl Server {
         let (ctx, crx) = channel::<(u32, usize)>();
         let req = Request { method: head.method, uri: uri, version: head.version, headers: head.headers, body: Body::pulled(rx, ctx.clone(), 1u32, len) };
         let (rtx, rrx) = channel::<Response>();
-        let h = self.handler;
         _ = task::spawn((async [move req] || {
             let resp = await h(req);
             let _ = try? rtx.send(resp);

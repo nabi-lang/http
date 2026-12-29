@@ -8,6 +8,7 @@ use pkg::multipart::Form;
 use pkg::status::StatusCode;
 use pkg::uri::{Uri, form_encode};
 use pkg::ws::Upgrade;
+use std::net::SocketAddr;
 
 /// The protocol a message travelled over.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,6 +37,9 @@ pub struct Request {
     pub version: Version = Version::Http11;
     pub headers: HeaderMap;
     pub body: Body;
+    /// The other end of the connection a server got it on: the client, or
+    /// the proxy in front. `none` in a request a client makes.
+    pub peer: SocketAddr | none = none;
 }
 
 impl Request {

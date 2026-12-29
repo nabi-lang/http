@@ -135,3 +135,24 @@ fn bodies() {
         expect((try? await Body::from_str("toolong").bytes(3)) is none, "limit");
     });
 }
+
+#[test]
+fn the_peer_of_a_request() {
+    async fn who(req: Request) -> Response {
+        Response::text(match req.peer {
+            a: std::net::SocketAddr => f"{a.ip()} {a.port() > 0u16}",
+            none => "none",
+        })
+    }
+    assert((try! Request::get("http://a/")).peer is none);
+    task::block_on(async {
+        let s = try! Server::bind("127.0.0.1:0", who);
+        let a = try! s.local_addr();
+        _ = task::spawn(async { try! await s.run(); 0 });
+        for v in [Version::Http11, Version::Http2] {
+            let r = try! await Client::new(ClientConfig { version: v }).get(f"http://{a}/");
+            assert(try! await r.body.text() == "127.0.0.1 true", f"{v}");
+        }
+        await s.shutdown();
+    });
+}
