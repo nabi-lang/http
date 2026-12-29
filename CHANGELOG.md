@@ -2,6 +2,15 @@
 
 All notable changes to this package. Versions follow semver, independent of the Nabi toolchain.
 
+## 0.2.2 (2026-12-30)
+
+- `Request::peer`: the address a server got the request from, over
+  HTTP/1.1 and HTTP/2.
+- A connection is read into one buffer instead of a new one for each read:
+  a server answers about a quarter more requests per second.
+- With Nabi 0.2.18 a server no longer slows down and uses more memory with
+  every request on a kept-alive connection.
+
 ## 0.2.1 (2026-12-11)
 
 - WebSocket (RFC 6455) on the client (`ws::connect`, `Client::websocket`,
