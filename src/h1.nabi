@@ -211,8 +211,8 @@ pub(pkg) fn parse_response_head(block: List<u8>, lim: Limits) throws (HttpError)
 /// The single valid Content-Length, if any.
 #[cfg(feature = "http1")]
 fn content_length(h: HeaderMap) throws (HttpError) -> u64 | none {
+    if !h.contains("content-length") { return none; }
     let all = h.get_all("content-length");
-    if all.is_empty() { return none; }
     if all.len() > 1 { throw bad(400u16, "repeated Content-Length"); }
     let s = all[0];
     if s.is_empty() || s.len() > 18 { throw bad(400u16, f"invalid Content-Length {s:?}"); }
@@ -236,8 +236,8 @@ fn codings(h: HeaderMap) -> List<str> {
 
 #[cfg(feature = "http1")]
 pub(pkg) fn request_framing(h: ReqHead) throws (HttpError) -> Framing {
-    let te = codings(h.headers);
-    if !te.is_empty() {
+    if h.headers.contains("transfer-encoding") {
+        let te = codings(h.headers);
         if h.version == Version::Http10 { throw bad(400u16, "Transfer-Encoding in HTTP/1.0"); }
         if h.headers.contains("content-length") { throw bad(400u16, "both Transfer-Encoding and Content-Length"); }
         if te[te.len() - 1] != "chunked" { throw bad(400u16, "Transfer-Encoding does not end in chunked"); }
@@ -253,8 +253,8 @@ pub(pkg) fn request_framing(h: ReqHead) throws (HttpError) -> Framing {
 #[cfg(feature = "http1")]
 pub(pkg) fn response_framing(method: Method, h: RespHead) throws (HttpError) -> Framing {
     if method == Method::HEAD || h.status < 200u16 || h.status == 204u16 || h.status == 304u16 { return Framing::Empty; }
-    let te = codings(h.headers);
-    if !te.is_empty() {
+    if h.headers.contains("transfer-encoding") {
+        let te = codings(h.headers);
         if h.headers.contains("content-length") { throw bad(400u16, "both Transfer-Encoding and Content-Length"); }
         if te[te.len() - 1] != "chunked" { return Framing::Close; }
         if te.len() != 1 { throw HttpError::new(ErrorKind::Unsupported, "unsupported transfer coding"); }
@@ -485,38 +485,50 @@ pub fn http_date(secs: i64) -> str {
 }
 
 #[cfg(any(feature = "http1", feature = "http2"))]
-pub(pkg) fn date_now() -> str { http_date(SystemTime::now().unix_secs()) }
+static DATE: Mutex<(i64, str)> = Mutex::new((-1i64, ""));
 
-/// Fields the message writer emits itself, so push_fields skips them. A
-/// request also skips `te`: the client owns transfer-coding negotiation.
-#[cfg(feature = "http1")]
-pub(pkg) fn writer_owned(with_te: bool) -> List<str> {
-    let f: List<str> = ["content-length", "transfer-encoding", "connection", "keep-alive", "upgrade"];
-    if with_te { f.push("te"); }
-    f
+/// `http_date` of now, made once a second.
+#[cfg(any(feature = "http1", feature = "http2"))]
+pub(pkg) fn date_now() -> str {
+    let now = SystemTime::now().unix_secs();
+    using g = DATE.lock() {
+        let (at, s) = g.get();
+        if at == now { return s; }
+    }
+    let s = http_date(now);
+    using g = DATE.lock() { g.set((now, s)); }
+    s
 }
 
-/// Write `h` as field lines, skipping the names in `skip`.
+/// Whether the message writer emits field `name` itself. In a request
+/// also `te`: the client owns transfer-coding negotiation.
 #[cfg(feature = "http1")]
-pub(pkg) fn push_fields(out: StrBuf, h: HeaderMap, skip: List<str>) {
-    for (n, v) in h.entries() {
-        let drop = false;
-        for s in skip {
-            if s == n { drop = true; }
-        }
-        if !drop {
-            out.push_str(n);
-            out.push_str(": ");
-            out.push_str(v);
-            out.push_str("\r\n");
-        }
+fn writer_owned(name: str, request: bool) -> bool {
+    match name {
+        "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "upgrade" => true,
+        "te" => request,
+        _ => false,
+    }
+}
+
+/// Write `h` as field lines, without those the writer owns.
+#[cfg(feature = "http1")]
+pub(pkg) fn push_fields(out: StrBuf, h: HeaderMap, request: bool) {
+    for i in 0..h.names.len() {
+        let n = h.names[i];
+        if writer_owned(n, request) { continue; }
+        out.push_str(n);
+        out.push_str(": ");
+        out.push_str(h.values[i]);
+        out.push_str("\r\n");
     }
 }
 
 /// The bytes of `s` followed by `tail`.
 #[cfg(feature = "http1")]
 pub(pkg) fn concat(s: str, tail: List<u8>) -> List<u8> {
-    let out = s.as_bytes().to_list();
+    let out: List<u8> = List::with_capacity(s.len() + tail.len());
+    out.extend(s.as_bytes());
     out.extend(tail);
     out
 }

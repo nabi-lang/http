@@ -18,6 +18,8 @@ pub struct Body {
     /// The length, when known (`Content-Length`).
     len: u64 | none = none;
     full: List<u8> | none = none;
+    /// `full` is to be read still: one flag, which copies share.
+    unread: List<bool> | none = none;
 }
 
 impl Body {
@@ -25,11 +27,7 @@ impl Body {
 
     pub fn from_bytes(data: List<u8>) -> Body {
         if data.is_empty() { return Body::empty(); }
-        let (tx, rx) = channel::<Chunk>();
-        // The reader owns what it receives; `full` stays ours for resends.
-        try! tx.send(data.clone());
-        tx.close();
-        Body { rx: rx, len: data.len() as u64, full: data }
+        Body { rx: none, len: data.len() as u64, full: data, unread: [true] }
     }
 
     pub fn from_str(s: str) -> Body { Body::from_bytes(s.as_bytes().to_list()) }
@@ -51,7 +49,7 @@ impl Body {
     pub fn len(self) -> u64 | none { self.len }
 
     /// Whether the body is known to be empty.
-    pub fn is_empty(self) -> bool { self.rx is none || self.len == 0u64 }
+    pub fn is_empty(self) -> bool { self.rx is none && self.unread is none || self.len == 0u64 }
 
     /// The bytes it was built from, if it was.
     pub fn replayable(self) -> List<u8> | none { self.full }
@@ -60,7 +58,7 @@ impl Body {
     pub async fn chunk(self) throws (HttpError) -> List<u8> | none {
         let rx = match self.rx {
             r: Receiver<Chunk> => r,
-            none => return none,
+            none => return self.whole(),
         };
         if let c: Sender<(u32, usize)> = self.credit { let _ = try? c.send((self.tag, 0usize)); }
         match await rx.recv_async() {
@@ -73,6 +71,15 @@ impl Body {
             e: HttpError => throw e,
             none => none,
         }
+    }
+
+    /// The bytes it was built from, the first time.
+    fn whole(self) -> List<u8> | none {
+        let u = self.unread ?? { return none; };
+        if !u[0] { return none; }
+        u[0] = false;
+        // The reader owns what it gets; `full` stays ours for resends.
+        self.full?.clone()
     }
 
     /// The whole body; throws `TooLarge` past `limit` bytes.

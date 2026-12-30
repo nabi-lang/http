@@ -626,9 +626,9 @@ async fn negotiate(io: Io, req: Request, ua: str | none, lim: Limits, deadline: 
     if !req.headers.contains("user-agent") {
         if let a: str = ua { out.push_str(f"user-agent: {a}\r\n"); }
     }
-    let skip = h1::writer_owned(true);
-    for n in ["sec-websocket-key", "sec-websocket-version", "sec-websocket-accept", "sec-websocket-extensions"] { skip.push(n); }
-    h1::push_fields(out, req.headers, skip);
+    let fields = req.headers.clone();
+    for n in ["sec-websocket-key", "sec-websocket-version", "sec-websocket-accept", "sec-websocket-extensions"] { fields.remove(n); }
+    h1::push_fields(out, fields, true);
     out.push_str(f"upgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: {key}\r\nsec-websocket-version: 13\r\n\r\n");
     try await io.write(out.to_str().as_bytes(), deadline);
     let block = try await h1::read_block(io, lim.max_head, deadline, deadline) ?? {

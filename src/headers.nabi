@@ -7,8 +7,8 @@ use pkg::error::{HttpError, parse_err};
 /// case); a name may repeat. Like `List`, a `HeaderMap` is a handle:
 /// copies share the fields (`clone` for an independent map).
 pub struct HeaderMap {
-    names: List<str>;
-    values: List<str>;
+    pub(pkg) names: List<str>;
+    pub(pkg) values: List<str>;
 }
 
 impl HeaderMap {
@@ -80,9 +80,11 @@ impl HeaderMap {
     /// Whether a comma-separated list header `name` contains `token`
     /// (ASCII case-insensitive): `has_token("connection", "close")`.
     pub fn has_token(self, name: str, token: str) -> bool {
+        let n = name.to_lowercase();
         let t = token.to_lowercase();
-        for v in self.get_all(name) {
-            for part in v.split(",") {
+        for i in 0..self.names.len() {
+            if self.names[i] != n { continue; }
+            for part in self.values[i].split(",") {
                 if part.trim().to_lowercase() == t { return true; }
             }
         }
