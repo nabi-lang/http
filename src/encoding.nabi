@@ -217,10 +217,12 @@ pub fn decode_body(body: Body, coding: str) throws (HttpError) -> Body {
     decode_stream(body, c, coding)
 }
 
-/// A decoding task over the non-empty `body`.
+/// A decoding task over the non-empty `body`, which it owns: the caller
+/// may be gone before the last chunk is read.
 fn decode_stream(body: Body, c: u8, coding: str) -> Body {
     let (w, out) = Body::channel();
-    _ = task::spawn(run_decode(body, w, c, coding));
+    let own = (body,);
+    _ = task::spawn(async { await run_decode(own.0, w, c, coding) });
     out
 }
 
@@ -290,10 +292,12 @@ fn encode_stream(body: Body, c: u8, level: u32) -> Body {
     let (w, out) = Body::channel();
     let lv = Level::new(level.min(9u32));
     let sink = Sink { out: List::new() };
+    // The task owns the body, as in `decode_stream`.
+    let own = (body,);
     if c == GZIP {
-        _ = task::spawn(pump_encode(compress::gzip::Encoder::new(sink, lv), sink, body, w));
+        _ = task::spawn(async { await pump_encode(compress::gzip::Encoder::new(sink, lv), sink, own.0, w) });
     } else {
-        _ = task::spawn(pump_encode(compress::zlib::Encoder::new(sink, lv), sink, body, w));
+        _ = task::spawn(async { await pump_encode(compress::zlib::Encoder::new(sink, lv), sink, own.0, w) });
     }
     out
 }
