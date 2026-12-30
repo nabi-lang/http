@@ -68,6 +68,42 @@ fn trickle(data: List<u8>, n: usize) -> Body {
     b
 }
 
+/// `data` in pieces, each sent when the reader asks, as a connection does.
+fn pulled(data: List<u8>) -> Body {
+    let (tx, rx) = channel::<List<u8> | HttpError>();
+    let (credit, asks) = channel::<(u32, usize)>();
+    _ = task::spawn(async {
+        for piece in data.chunks(500) {
+            // `(tag, 0)` asks for a chunk, `(tag, n)` tells one was read.
+            loop {
+                let (_, n) = (await asks.recv_async()) ?? { tx.close(); return; };
+                if n == 0 { break; }
+            }
+            try tx.send(piece.to_list()) catch _ { return; };
+        }
+        tx.close();
+    });
+    Body::pulled(rx, credit, 1u32, none)
+}
+
+// The coder's task owns the body: here nobody else has it by the time the
+// first chunk is read.
+#[test]
+fn a_body_handed_on() {
+    fn decoded(data: List<u8>) -> Body { let b = pulled(data); try! decode_body(b, "gzip") }
+    fn encoded(data: List<u8>) -> Body { let b = pulled(data); try! encode_body(b, "gzip") }
+    task::block_on(async {
+        let data = bytes(text_of(3000));
+        let z = try! encode(data, "gzip");
+        let d = decoded(z);
+        await task::sleep(time::Duration::ms(5));
+        expect(try! await d.bytes() == data, "decoded");
+        let e = encoded(data.clone());
+        await task::sleep(time::Duration::ms(5));
+        expect(try! decode(try! await e.bytes(), "gzip") == data, "encoded");
+    });
+}
+
 #[test]
 fn streaming_bodies() {
     task::block_on(async {
