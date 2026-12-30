@@ -34,7 +34,9 @@ use core::sync::Frozen;
 use std::net::tls;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 
-/// The request handler: one call per request, each in its own task.
+/// The request handler: one call per request, in the task of the
+/// connection or, for a request with a body and over HTTP/2, one of its
+/// own.
 pub type Handler = fn(Request) -> AsyncFuture<Response> + Send + Sync;
 
 /// Server settings. Every field has a default.
@@ -65,8 +67,9 @@ struct ConnEntry {
     /// A duplicate of the connection's socket, to shut it down (`none`
     /// if the OS would not make one).
     s: TcpStream | none;
-    /// Waiting for a request (HTTP/1.1): closed at once on shutdown.
-    idle: bool;
+    /// Waiting for a request (HTTP/1.1): closed at once on shutdown. The
+    /// connection has it too, and sets it.
+    idle: Atomic<bool>;
     /// Draining notice for an HTTP/2 connection.
     drain: Sender<i32> | none;
 }
@@ -202,7 +205,7 @@ impl Server {
         self.stop_tx.close();
         using g = self.conns.lock() {
             for e in g.get().values() {
-                if e.idle { cut(e); }
+                if e.idle.load() { cut(e); }
                 if let d: Sender<i32> = e.drain { let _ = try? d.send(1); }
             }
         }
@@ -228,27 +231,13 @@ impl Server {
         using g = self.conns.lock() { g.get().insert(id, e); }
     }
 
-    /// Mark connection `id` idle (`true`) or busy; `false` if the server
-    /// is stopping (then the connection should end).
-    #[cfg(feature = "http1")]
-    fn mark(self, id: u64, idle: bool) -> bool {
-        using g = self.conns.lock() {
-            let d = g.get();
-            if let e: ConnEntry = d.get(id) {
-                e.idle = idle;
-                d.insert(id, e);
-            }
-        }
-        !self.stopping.load()
-    }
-
     /// Connection `id` is HTTP/2: never idle, drained by `tx`.
     fn set_drain(self, id: u64, tx: Sender<i32>) {
         using g = self.conns.lock() {
             let d = g.get();
             if let e: ConnEntry = d.get(id) {
                 e.drain = tx;
-                e.idle = false;
+                e.idle.store(false);
                 d.insert(id, e);
             }
         }
@@ -272,7 +261,8 @@ impl Server {
         };
         let id = self.ids.fetch_add(1u64);
         let dup: TcpStream | none = try s.try_clone() catch _ { none };
-        self.set_entry(id, ConnEntry { s: dup, idle: true, drain: none });
+        let idle: Atomic<bool> = Atomic::new(true);
+        self.set_entry(id, ConnEntry { s: dup, idle: idle, drain: none });
         let secure = self.tls_config();
         let plain = secure is none;
         let io = match secure {
@@ -295,7 +285,7 @@ impl Server {
                 self.set_drain(id, dtx);
                 await self.serve_h2(io, h, drx);
             } else {
-                await self.serve_h1(io, h, id);
+                await self.serve_h1(io, h, idle);
             }
         }
         io.close();
@@ -309,13 +299,15 @@ impl Server {
     async fn serve_h2(self, _io: Io, _h: Handler, _drain: Receiver<i32>) {}
 
     #[cfg(not(feature = "http1"))]
-    async fn serve_h1(self, _io: Io, _h: Handler, _id: u64) {}
+    async fn serve_h1(self, _io: Io, _h: Handler, _idle: Atomic<bool>) {}
 
     #[cfg(feature = "http1")]
-    async fn serve_h1(self, io: Io, h: Handler, id: u64) {
+    async fn serve_h1(self, io: Io, h: Handler, idle: Atomic<bool>) {
         let cfg = self.cfg;
         loop {
-            if !self.mark(id, true) { break; }
+            // Idle first: a shutdown after this look sees it and cuts us.
+            idle.store(true);
+            if self.stopping.load() { break; }
             let first = deadline_in(cfg.idle_timeout);
             let block = try await h1::read_block(io, cfg.limits.max_head, first, deadline_in(cfg.header_timeout)) catch e: HttpError {
                 if e.code > 0u32 { let _ = try? await write_error(io, e, cfg); }
@@ -325,7 +317,7 @@ impl Server {
                 x: List<u8> => x,
                 none => break,
             };
-            _ = self.mark(id, false);
+            idle.store(false);
             let keep = try await self.exchange(io, h, b) catch e: HttpError {
                 if e.code > 0u32 { let _ = try? await write_error(io, e, cfg); }
                 false
@@ -342,18 +334,25 @@ impl Server {
         let fr = try h1::request_framing(head);
         let uri = try request_uri(head);
         let cont: str | none = none;
-        for e in head.headers.get_all("expect") {
-            if e.to_lowercase() != "100-continue" { throw h1::bad(417u16, f"unsupported expectation {e:?}"); }
-            if head.version == Version::Http11 { cont = "HTTP/1.1 100 Continue\r\n\r\n"; }
+        if head.headers.contains("expect") {
+            for e in head.headers.get_all("expect") {
+                if e.to_lowercase() != "100-continue" { throw h1::bad(417u16, f"unsupported expectation {e:?}"); }
+                if head.version == Version::Http11 { cont = "HTTP/1.1 100 Continue\r\n\r\n"; }
+            }
         }
         let keep = if head.version == Version::Http11 {
             !head.headers.has_token("connection", "close")
         } else {
             head.headers.has_token("connection", "keep-alive")
         };
+        if fr is Framing::Empty {
+            // Nothing to feed the handler while it runs: call it here.
+            let req = Request { method: head.method, uri: uri, version: head.version, headers: head.headers, body: Body::empty() };
+            let resp = await h(req);
+            return try await self.finish(io, head.method, head.version, resp, keep, Pumped::Complete);
+        }
         let len: u64 | none = match fr {
             Framing::Length(n) => n,
-            Framing::Empty => 0u64,
             _ => none,
         };
         let (tx, rx) = channel::<Chunk>();
@@ -380,6 +379,13 @@ impl Server {
             r: Response => r,
             none => Response::new(StatusCode::INTERNAL_SERVER_ERROR),
         };
+        try await self.finish(io, head.method, head.version, resp, keep, pumped)
+    }
+
+    /// Answer a `method` request with `resp`; whether the connection stays open.
+    #[cfg(feature = "http1")]
+    async fn finish(self, io: Io, method: Method, version: Version, resp: Response, keep: bool, pumped: Pumped) throws (HttpError) -> bool {
+        let cfg = self.cfg;
         if let up: Upgrade = resp.upgrade {
             if resp.status == StatusCode::SWITCHING_PROTOCOLS && pumped == Pumped::Complete && !self.stopping.load() {
                 try await write_switch(io, resp, cfg.io_timeout);
@@ -389,7 +395,7 @@ impl Server {
             resp = Response::new(StatusCode::SERVICE_UNAVAILABLE);
         }
         let k = keep && pumped == Pumped::Complete && !self.stopping.load();
-        try await write_response(io, resp, head.method, head.version, k, cfg.io_timeout)
+        try await write_response(io, resp, method, version, k, cfg.io_timeout)
     }
 }
 
@@ -483,7 +489,7 @@ async fn write_switch(io: Io, resp: Response, timeout: Duration | none) throws (
     try resp.headers.validate();
     let out = StrBuf::new();
     out.push_str("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n");
-    h1::push_fields(out, resp.headers, h1::writer_owned(false));
+    h1::push_fields(out, resp.headers, false);
     out.push_str("\r\n");
     try await io.write(out.to_str().as_bytes(), deadline_in(timeout));
 }
@@ -504,10 +510,8 @@ pub(pkg) async fn write_response(io: Io, resp: Response, method: Method, version
     let out = StrBuf::new();
     out.push_str(f"HTTP/1.1 {code} {resp.status.reason()}\r\n");
     if !h.contains("date") { out.push_str(f"date: {h1::date_now()}\r\n"); }
-    // Fields the writer owns.
-    let skip = h1::writer_owned(false);
     let user_len = h.get("content-length");
-    h1::push_fields(out, h, skip);
+    h1::push_fields(out, h, false);
     let body = resp.body;
     let send_body = !no_body && method != Method::HEAD;
     let chunked = false;

@@ -3,7 +3,7 @@
 
 use pkg::error::{ErrorKind, HttpError};
 use pkg::tls::{In, Link, Op, Side};
-use core::future::AsyncFuture;
+use core::future::{AsyncFuture, Context, Future, Poll};
 use core::io::{IoError, IoErrorKind};
 use std::net::{Shutdown, TcpStream};
 
@@ -211,7 +211,9 @@ impl Io {
                 }
             },
             s: TcpStream => {
-                let r = await within(write_res(s, data), deadline, "write");
+                // Mostly the socket takes it all at once: no timer then.
+                let f = write_res(s, data);
+                let r = await Once { f: f } ?? { await within(f, deadline, "write") };
                 if let Result::Err(e) = r { throw io_err(e); }
             },
         }
@@ -290,6 +292,22 @@ async fn write_res(s: TcpStream, data: Slice<u8>) -> Result<usize, IoError> {
 async fn expire<T>(d: Duration, what: str) -> Result<T, IoError> {
     await task::sleep(d);
     Result::Err(IoError::new(IoErrorKind::TimedOut, f"{what}: timed out"))
+}
+
+/// `f` polled once: its result, or `none` if it has to wait (await `f`
+/// itself then).
+struct Once<T> {
+    f: AsyncFuture<T>;
+}
+
+impl<T> Future for Once<T> {
+    type Output = T | none;
+    fn poll(ref self, ref ctx: Context) -> Poll<T | none> {
+        match self.f.poll(ref ctx) {
+            Poll::Ready(v) => Poll::Ready(v),
+            Poll::Pending => Poll::Ready(none),
+        }
+    }
 }
 
 /// `f`'s result, or a `TimedOut` error at `deadline` (`f` is then

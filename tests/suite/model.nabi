@@ -156,3 +156,17 @@ fn the_peer_of_a_request() {
         await s.shutdown();
     });
 }
+
+#[test]
+fn a_body_from_bytes_is_read_once() {
+    task::block_on(async {
+        let b = Body::from_str("hello");
+        assert(!b.is_empty());
+        assert_eq(b.len(), 5u64);
+        assert_eq((try! await b.chunk()) is List<u8>, true);
+        // Read: only what resends it is left.
+        assert((try! await b.chunk()) is none);
+        let kept = b.replayable() ?? { panic("the bytes are gone"); };
+        assert_eq(kept.len(), 5usize);
+    });
+}
