@@ -2,6 +2,15 @@
 
 All notable changes to this package. Versions follow semver, independent of the Nabi toolchain.
 
+## 0.2.3 (2026-12-31)
+
+- A server answers a request without a body in the task of its connection
+  instead of one of its own, and answers about twice as many requests a
+  second.
+- A body received from a connection and given to `decode_body` or
+  `encode_body` is no longer cut short when the function that did so returns
+  before it is read.
+
 ## 0.2.2 (2026-12-30)
 
 - `Request::peer`: the address a server got the request from, over
